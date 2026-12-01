@@ -1,0 +1,591 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * Companion module: cron hook, guest status API, admin setup check, file copy.
+ * Page texts and the Bitails-only guard are here too, because they depend on the module.
+ */
+
+if (!class_exists('FOSSBilling\InjectionAwareInterface')) {
+    eval('namespace FOSSBilling; interface InjectionAwareInterface {}');
+}
+if (!class_exists('Box_Event')) {
+    eval('class Box_Event { public function __construct(private $di) {} public function getDi() { return $this->di; } }');
+}
+if (!class_exists('FOSSBilling\Api\AbstractApi')) {
+    eval('namespace FOSSBilling\Api; abstract class AbstractApi { protected $di; public function setDi($di): void { $this->di = $di; } }');
+}
+require_once __DIR__ . '/../module/Service.php';
+require_once __DIR__ . '/../module/Api/Guest.php';
+require_once __DIR__ . '/../module/Api/Admin.php';
+
+/** A gateway row and a service that hands out adapters. */
+class ModuleRig
+{
+    public Rig $rig;
+    public Pimple\Container $di;
+    public array $rows = [];
+    public array $adapters = [];
+    public array $logged = [];
+    public array $dbal = ['ext' => ['status' => 'installed', 'version' => '1.0.0'], 'hook' => 1];
+    public ?string $lastCron = '2026-11-30 10:00:00';
+
+    public function __construct(array $config = [])
+    {
+        $this->rig = new Rig($config);
+        $self = $this;
+        $this->di = new Pimple\Container();
+        $logger = new class($this) {
+            public function __construct(private ModuleRig $m)
+            {
+            }
+
+            public function __call(string $level, array $args): void
+            {
+                $this->m->logged[] = $level . ': ' . (string) ($args[0] ?? '');
+            }
+        };
+        $this->di['logger'] = $logger;
+        $this->di['cache'] = $this->rig->cache;
+        $this->di['db'] = new class($this) {
+            public function __construct(private ModuleRig $m)
+            {
+            }
+
+            public function find(string $type, string $sql, array $params): array
+            {
+                return $this->m->rows;
+            }
+
+            public function findOne(string $type, string $sql, array $params): ?object
+            {
+                foreach ($this->m->rows as $r) {
+                    if ($type === 'PayGateway' && (int) $r->id === (int) $params[0]) {
+                        return $r;
+                    }
+                }
+
+                return null;
+            }
+        };
+        $this->di['dbal'] = new class($this) {
+            public function __construct(private ModuleRig $m)
+            {
+            }
+
+            public function fetchAssociative(string $sql, array $p = []): array|false
+            {
+                return $this->m->dbal['ext'] ?? false;
+            }
+
+            public function fetchOne(string $sql, array $p = []): mixed
+            {
+                return str_contains($sql, 'extension_meta') ? ($this->m->dbal['hook'] ?? false) : 1;
+            }
+        };
+        $this->rig->di['dbal'] = $this->di['dbal'];
+        $original = $this->rig->di['mod_service'];
+        $this->rig->di['mod_service'] = function (string $mod, ?string $sub = null) use ($self, $original) {
+            if (strtolower($mod . '/' . ($sub ?? '')) === 'system/') {
+                return new class($self) {
+                    public function __construct(private ModuleRig $m)
+                    {
+                    }
+
+                    public function getParamValue(string $k): ?string
+                    {
+                        return $this->m->lastCron;
+                    }
+                };
+            }
+
+            return $original($mod, $sub);
+        };
+        $this->di['mod_service'] = function (string $mod, ?string $sub = null) use ($self) {
+            if (strtolower($mod . '/' . ($sub ?? '')) === 'system/') {
+                return new class($self) {
+                    public function __construct(private ModuleRig $m)
+                    {
+                    }
+
+                    public function getParamValue(string $k): ?string
+                    {
+                        return $this->m->lastCron;
+                    }
+                };
+            }
+
+            return new class($self) {
+                public function __construct(private ModuleRig $m)
+                {
+                }
+
+                public function getPaymentAdapter(object $row, ?object $invoice = null): object
+                {
+                    $a = $this->m->adapters[(int) $row->id] ?? null;
+                    if ($a instanceof Throwable) {
+                        throw $a;
+                    }
+
+                    return $a;
+                }
+            };
+        };
+    }
+
+    public function addGateway(int $id, object $adapter, array $config = ['xpub' => Rig::XPUB]): object
+    {
+        $row = (object) ['id' => $id, 'gateway' => 'Bitcoinsv', 'config' => json_encode($config)];
+        $this->rows[] = $row;
+        $this->adapters[$id] = $adapter;
+
+        return $row;
+    }
+
+    public function api(string $class): object
+    {
+        $api = new $class();
+        $api->setDi($this->di);
+
+        return $api;
+    }
+}
+
+// ---- Cron hook ----
+$m = new ModuleRig();
+$m->rig->invoice(100);
+$m->rig->html(100);
+$m->addGateway(3, $m->rig->adapter);
+$m->addGateway(4, new RuntimeException('a gateway without an xpub is not built'), ['xpub' => '']);
+$m->addGateway(5, new RuntimeException('boom'));
+$m->addGateway(6, new Payment_Exception('The payment tolerance must be a number from 0 to 5.', null, 4003));
+$m->rig->advance(30);
+$calls = $m->rig->http->count('/addresses/history/all');
+Box\Mod\Bitcoinsv\Service::onAfterAdminCronRun(new Box_Event($m->di));
+assertEquals($calls + 1, $m->rig->http->count('/addresses/history/all'), 'The cron hook checks the pending payment of each gateway');
+assertEquals(2, count($m->logged), 'A gateway without an xpub is skipped, the other failures are logged, the hook never throws');
+assertTrue(str_starts_with($m->logged[0], 'error: Bitcoin SV (BSV): the cron check failed: boom'), 'The error line names the gateway family and the reason');
+assertTrue(str_starts_with($m->logged[1] ?? '', 'error: Bitcoin SV (BSV): the cron check failed: The payment tolerance'), 'Saved settings that fail are logged, not skipped');
+assertEquals([], array_keys($m->rig->db->models['Transaction'] ?? []), 'The cron hook writes no callback row');
+$m->rig->advance(600);
+Box\Mod\Bitcoinsv\Service::onAfterAdminCronRun(new Box_Event($m->di));
+assertEquals(2, count($m->logged), 'The same failure is logged at most once an hour');
+$m->rig->advance(3600);
+Box\Mod\Bitcoinsv\Service::onAfterAdminCronRun(new Box_Event($m->di));
+assertEquals(4, count($m->logged), 'After an hour the failures are logged again');
+
+$m = new ModuleRig();
+$m->di['db'] = new class {
+    public function find(): array
+    {
+        throw new RuntimeException('database gone');
+    }
+};
+Box\Mod\Bitcoinsv\Service::onAfterAdminCronRun(new Box_Event($m->di));
+assertTrue(count($m->logged) === 1 && str_contains($m->logged[0], 'database gone'), 'A failure in the hook itself is logged and not thrown');
+
+$m = new ModuleRig();
+$m->addGateway(3, $m->rig->adapter);
+$m->rig->advance(1);
+$called = 0;
+$m->rig->http->route('POST', '/addresses/history/all', function () use (&$called) {
+    $called++;
+
+    return [200, '[]'];
+});
+Box\Mod\Bitcoinsv\Service::onAfterAdminCronRun(new Box_Event($m->di));
+assertEquals(0, $called, 'No pending payment: no chain call');
+assertTrue(Box\Mod\Bitcoinsv\Service::loadAdapter(), 'The module finds the gateway class');
+assertTrue((new Box\Mod\Bitcoinsv\Service())->uninstall(), 'Uninstall succeeds and keeps the tables');
+
+// ---- Guest status API ----
+$m = new ModuleRig();
+$m->rig->invoice(110);
+$m->rig->html(110);
+$m->addGateway(3, $m->rig->adapter);
+$guest = $m->api(Box\Mod\Bitcoinsv\Api\Guest::class);
+$token = callPrivate($m->rig->adapter, 'statusToken', 110, $m->rig->row(110)['address']);
+$m->rig->advance(30);
+$r = $guest->payment_status(['gateway_id' => 3, 'invoice_id' => 110, 'token' => $token, 'action' => '']);
+assertTrue(($r['v'] ?? 0) === 1 && $r['state'] === 'waiting', 'A valid status request returns the view');
+assertTrue(!isset($r['_history_ok']), 'Internal keys do not reach the browser');
+assertEquals([], array_keys($m->rig->db->models['Transaction'] ?? []), 'A status request creates no transaction row');
+foreach ([
+    'wrong token' => ['gateway_id' => 3, 'invoice_id' => 110, 'token' => str_repeat('0', 32), 'action' => ''],
+    'wrong gateway' => ['gateway_id' => 9, 'invoice_id' => 110, 'token' => $token, 'action' => ''],
+    'unknown action' => ['gateway_id' => 3, 'invoice_id' => 110, 'token' => $token, 'action' => 'delete'],
+    'no token' => ['gateway_id' => 3, 'invoice_id' => 110],
+    'not an array' => 'x',
+] as $label => $body) {
+    $calls = count($m->rig->http->log);
+    assertEquals(['stale' => true], $guest->payment_status($body), "Status request with {$label}: stale");
+    assertEquals($calls, count($m->rig->http->log), "Status request with {$label}: no chain call");
+}
+$calls = $m->rig->http->count('/addresses/history/all');
+$m->rig->advance(5);
+$guest->payment_status(['gateway_id' => 3, 'invoice_id' => 110, 'token' => $token, 'action' => 'check']);
+assertEquals($calls + 1, $m->rig->http->count('/addresses/history/all'), 'The check action runs one chain check');
+$m->rig->advance(1);
+$guest->payment_status(['gateway_id' => 3, 'invoice_id' => 110, 'token' => $token, 'action' => 'check']);
+assertEquals($calls + 1, $m->rig->http->count('/addresses/history/all'), 'A second check within 5 seconds is ignored');
+$m->adapters[3] = new RuntimeException('adapter failed');
+$r = $guest->payment_status(['gateway_id' => 3, 'invoice_id' => 110, 'token' => $token, 'action' => '']);
+assertEquals(['error' => true], $r, 'A failure inside the gateway is not shown as an out-of-date page');
+
+// ---- Admin setup check ----
+$m = new ModuleRig();
+$admin = $m->api(Box\Mod\Bitcoinsv\Api\Admin::class);
+$r = $admin->test_setup(['gateway_id' => 7]);
+assertTrue($r['checks'] === [] && str_contains($r['error'][0], 'Save the gateway first'), 'Unknown gateway: a plain message');
+$m->addGateway(8, $m->rig->adapter, ['xpub' => '']);
+$r = $admin->test_setup(['gateway_id' => 8]);
+assertTrue(str_contains($r['error'][0], 'The xpub is not set') && $r['checks'] === [], 'Empty xpub: Paste it, click Update Gateway, then press Test setup');
+$m->addGateway(3, $m->rig->adapter);
+$r = $admin->test_setup(['gateway_id' => 3, 'address' => '<script>']);
+assertTrue(str_contains($r['error'][0], 'not valid'), 'A sample address with odd characters is refused');
+$m->rig->http->route('GET', '/chain/info', fn () => [200, '{"blocks":977800}']);
+$r = $admin->test_setup(['gateway_id' => 3, 'address' => Rig::ADDR0]);
+assertEquals([], $r['error'], 'No error when the setup is complete');
+$names = array_column($r['checks'], 'name');
+assertEquals(['Module', 'Cron', 'xpub', 'Addresses', 'Your address', 'WhatsOnChain', 'BananaBlocks', 'Bitails'], $names, 'One line per item, providers in the order used, then the unused ones');
+$byName = array_column($r['checks'], null, 'name');
+assertTrue($byName['Module']['ok'] === true && str_contains($byName['Module']['message'], 'version 1.0.0'), 'Module line: active and version');
+assertTrue($byName['Cron']['ok'] === true && str_contains($byName['Cron']['message'], '2026-11-30 10:00:00'), 'Cron line: hooked and last run');
+assertTrue($byName['xpub']['ok'] === true, 'xpub line: valid');
+assertTrue($byName['Addresses']['ok'] === null && str_contains($byName['Addresses']['message'], Rig::ADDR0), 'Addresses line shows m/0/0');
+assertTrue($byName['Your address']['ok'] === true, 'A sample address that matches m/0/N is accepted');
+assertTrue($byName['WhatsOnChain']['ok'] === true && str_contains($byName['WhatsOnChain']['message'], '977800'), 'WhatsOnChain line: answered, block height');
+assertTrue($byName['BananaBlocks']['ok'] === null && $byName['BananaBlocks']['message'] === 'Not used.' && $byName['Bitails']['ok'] === null, 'Providers left out by the fallback switch show Not used');
+$r = $admin->test_setup(['gateway_id' => 3, 'address' => '1BoatSLRHtKNngkdXEeobR76b53LETtpyT']);
+$byName = array_column($r['checks'], null, 'name');
+assertTrue($byName['Your address']['ok'] === false && str_contains($byName['Your address']['message'], 'account xpub'), 'A sample address of another wallet is refused with a hint');
+
+$m = new ModuleRig(['start_index' => '19']);
+$m->addGateway(3, $m->rig->adapter, ['xpub' => Rig::XPUB, 'start_index' => '19']);
+$m->rig->http->route('GET', '/chain/info', fn () => [200, '{"blocks":977800}']);
+$admin = $m->api(Box\Mod\Bitcoinsv\Api\Admin::class);
+$addr19 = Payment_Adapter_Bitcoinsv::deriveAddressFromXpub(Rig::XPUB, 0, 19);
+$r = $admin->test_setup(['gateway_id' => 3, 'address' => Rig::ADDR0]);
+$byName = array_column($r['checks'], null, 'name');
+assertTrue(str_contains($byName['Addresses']['message'], 'First address (m/0/0): ' . Rig::ADDR0) && str_contains($byName['Addresses']['message'], 'Next invoice address (m/0/19): ' . $addr19), 'With Start index 19 the Addresses line shows m/0/0 and m/0/19');
+assertTrue($byName['Your address']['ok'] === true, 'With Start index 19 the first address of the wallet (m/0/0) is accepted');
+$r = $admin->test_setup(['gateway_id' => 3, 'address' => $addr19]);
+$byName = array_column($r['checks'], null, 'name');
+assertTrue($byName['Your address']['ok'] === true, 'With Start index 19 the next invoice address (m/0/19) is accepted');
+$r = $admin->test_setup(['gateway_id' => 3, 'address' => Payment_Adapter_Bitcoinsv::deriveAddressFromXpub(Rig::XPUB, 0, 5)]);
+$byName = array_column($r['checks'], null, 'name');
+assertTrue($byName['Your address']['ok'] === false && str_contains($byName['Your address']['message'], 'not m/0/0 or m/0/19'), 'Another address of the same wallet is not accepted, and the line names both indexes');
+
+$m = new ModuleRig(['chain_fallback' => '1']);
+$m->addGateway(3, $m->rig->adapter);
+$m->dbal = ['ext' => false, 'hook' => false];
+$m->lastCron = null;
+$m->rig->http->route('GET', 'whatsonchain.com', fn () => [503, '']);
+$m->rig->http->route('GET', 'bananablocks.com', fn () => [200, '{"blocks":42}']);
+$m->rig->http->route('GET', 'bitails.io', fn () => [429, '']);
+$r = $m->api(Box\Mod\Bitcoinsv\Api\Admin::class)->test_setup(['gateway_id' => 3]);
+$byName = array_column($r['checks'], null, 'name');
+assertTrue($byName['Module']['ok'] === false && $byName['Cron']['ok'] === false, 'Module not active and hook missing: crosses with a hint');
+assertTrue($byName['WhatsOnChain']['ok'] === false && $byName['BananaBlocks']['ok'] === true && $byName['Bitails']['ok'] === false, 'Each provider gets its own line with its own result');
+assertTrue(str_contains($byName['Bitails']['message'], 'limiting'), 'A provider that limits requests says so');
+assertTrue(!isset($byName['Your address']), 'No sample address: no address line');
+assertTrue(str_contains($byName['Module']['message'], 'Activate Bitcoin SV (BSV) under Extensions'), 'Module line: the hint names the Extensions page');
+$panel = callPrivate(Payment_Adapter_Bitcoinsv::class, 'setupPanel');
+assertTrue(str_contains($panel, "document.addEventListener('submit'") && str_contains($panel, '{ edited = false; }'), 'Saving the gateway form counts as saved, because FOSSBilling saves it without a reload');
+assertTrue(str_contains($panel, 'code(err) !== 715') && str_contains($panel, "post('extension/activate', { type: 'mod', id: 'bitcoinsv' })"), 'When the module is not active, Test setup activates it once and tests again');
+
+// ---- Module files ----
+$tmp = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'bsv-mod-' . bin2hex(random_bytes(4));
+$src = __DIR__ . '/../module';
+$dest = $tmp . '/modules/Bitcoinsv';
+assertTrue(Payment_Adapter_Bitcoinsv::ensureModuleFiles($src, $dest), 'A missing module folder is written');
+foreach (['manifest.json', 'Service.php', 'Api/Guest.php', 'Api/Admin.php'] as $f) {
+    assertTrue(is_file($dest . '/' . $f) && hash_file('sha256', $dest . '/' . $f) === hash_file('sha256', $src . '/' . $f), "Copied: {$f}");
+}
+touch($dest . '/Service.php', 1_000_000);
+assertTrue(Payment_Adapter_Bitcoinsv::ensureModuleFiles($src, $dest) && filemtime($dest . '/Service.php') === 1_000_000, 'A current module is left alone');
+file_put_contents($dest . '/Api/Guest.php', '<?php // old');
+assertTrue(Payment_Adapter_Bitcoinsv::ensureModuleFiles($src, $dest) && hash_file('sha256', $dest . '/Api/Guest.php') === hash_file('sha256', $src . '/Api/Guest.php'), 'An outdated module is replaced');
+$foreign = $tmp . '/modules/Other';
+mkdir($foreign, 0775, true);
+file_put_contents($foreign . '/Service.php', '<?php namespace Box\Mod\Other; class Service {}');
+assertTrue(!Payment_Adapter_Bitcoinsv::ensureModuleFiles($src, $foreign) && !is_file($foreign . '/manifest.json') && !is_file($foreign . '/Api/Guest.php'), 'A folder that is not ours is refused and nothing is written');
+$broken = $tmp . '/modules/Broken';
+mkdir($broken, 0775, true);
+file_put_contents($broken . '/Api', 'a file where a folder must go');
+file_put_contents($broken . '/Service.php', '<?php namespace Box\Mod\Bitcoinsv; class Service {}');
+assertTrue(!Payment_Adapter_Bitcoinsv::ensureModuleFiles($src, $broken) && !is_file($broken . '/manifest.json'), 'A failed copy writes no manifest, so the next page view tries again');
+$half = $tmp . '/modules/Half';
+mkdir($half . '/Api', 0775, true);
+copy($src . '/Api/Admin.php', $half . '/Api/Admin.php');
+assertTrue(Payment_Adapter_Bitcoinsv::ensureModuleFiles($src, $half) && is_file($half . '/Service.php') && is_file($half . '/manifest.json'), 'A copy that stopped before Service.php is written again');
+$named = $tmp . '/modules/Named';
+mkdir($named, 0775, true);
+file_put_contents($named . '/manifest.json', '{"id":"another"}');
+assertTrue(!Payment_Adapter_Bitcoinsv::ensureModuleFiles($src, $named) && !is_file($named . '/Service.php'), 'A folder whose manifest names another module is refused');
+$bundled = json_decode((string) file_get_contents($src . '/manifest.json'), true);
+$root = json_decode((string) file_get_contents(__DIR__ . '/../manifest.json'), true);
+assertEquals($root['version'], $bundled['version'], 'The module version equals the gateway version');
+assertTrue($bundled['id'] === 'bitcoinsv' && $bundled['type'] === 'mod' && $bundled['minimum_fossbilling_version'] === '0.8.9', 'Module manifest: id, type, minimum FOSSBilling');
+$it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
+foreach ($it as $f) {
+    $f->isDir() ? rmdir($f->getPathname()) : unlink($f->getPathname());
+}
+rmdir($tmp);
+
+// ---- Page texts ----
+$rig = new Rig();
+$labels = callPrivate($rig->adapter, 'labels');
+$messages = [];
+foreach (array_keys($labels) as $k) {
+    if (str_ends_with($k, '_detail')) {
+        $messages[] = substr($k, 0, -7);
+    }
+}
+foreach (['not_ready_chain', 'not_ready_rate', 'waiting', 'expired', 'seen_cron', 'seen_open', 'seen_zero', 'finalizing_cron', 'finalizing_open', 'finalizing_zero', 'finalizing_late', 'partial', 'partial_unknown', 'paid', 'closed_paid', 'closed_other'] as $msg) {
+    assertTrue(in_array($msg, $messages, true) && $labels[$msg] !== '' && $labels[$msg . '_detail'] !== '', "Status line and sentence exist for {$msg}");
+}
+assertEquals('Awaiting payment', $labels['waiting'], 'Waiting status line');
+assertEquals('Payment detected, confirming', $labels['seen_cron'], 'Seen status line');
+assertEquals('Amount was short', $labels['partial'], 'Partial status line');
+assertEquals('Payment confirmed', $labels['paid'], 'Paid status line');
+assertEquals('Price expired', $labels['expired'], 'Expired status line');
+assertEquals('finalizing_cron', callPrivate($rig->adapter, 'finalizingMessage', true), 'Finalizing with the cron job running says the page can be closed');
+assertEquals('finalizing_open', callPrivate($rig->adapter, 'finalizingMessage', false), 'Finalizing without a recent cron run asks to keep the page open');
+$rigZero = new Rig(['min_confirmations' => '0']);
+assertEquals('finalizing_zero', callPrivate($rigZero->adapter, 'finalizingMessage', true), 'With 0 confirmations finalizing has its own text');
+assertTrue(!str_contains($labels['finalizing_zero_detail'], 'confirmation') && !str_contains($labels['finalizing_late_detail'], 'confirm'), 'The texts that can show with 0 confirmations do not speak of a confirmation');
+$script = callPrivate(Payment_Adapter_Bitcoinsv::class, 'script');
+assertTrue(str_contains($script, 'if (!finalSince) { finalSince = Date.now(); }') && str_contains($script, "if (Date.now() - finalSince >= 180000) { msg = 'finalizing_late'; }"), 'The page shows the late text after it has shown a finalizing message for 3 minutes');
+assertTrue(str_contains($script, '} else { finalSince = 0; }'), 'The 3 minutes start again after any other message');
+$rig->invoice(120);
+$html = $rig->html(120);
+assertTrue(str_contains($html, 'BSV address') && str_contains($html, 'The invoice is marked paid after 1 confirmation.') && str_contains($html, 'Awaiting payment'), 'The page shows the address label, the confirmation note and the status line');
+$rig0 = new Rig(['min_confirmations' => '0']);
+$rig0->invoice(121);
+assertTrue(str_contains($rig0->html(121), 'as soon as the payment is seen on the network'), 'With 0 confirmations the note says so');
+
+// ---- A confirmed-only provider ----
+$bitailsRig = function (): Rig {
+    $rig = new Rig(['chain_fallback' => '1']);
+    $rig->invoice(130);
+    $rig->html(130);
+
+    return $rig;
+};
+$takeDown = function (Rig $rig): void {
+    $rig->http->route('POST', 'whatsonchain.com', fn () => [503, '']);
+    $rig->http->route('GET', 'whatsonchain.com', fn () => [503, '']);
+    $rig->http->route('POST', 'bananablocks.com', fn () => [503, '']);
+    $rig->http->route('GET', 'bananablocks.com', fn () => [503, '']);
+    $rig->http->route('POST', '/address/history/multi', function (string $url, array $o) use ($rig) {
+        $rows = [];
+        foreach ($o['json']['addresses'] as $a) {
+            foreach ($rig->chain->txs as $txid => $tx) {
+                foreach ($tx['outs'] as [$addr]) {
+                    if ($addr === $a) {
+                        $rows[] = ['address' => $a, 'txid' => $txid, 'blockheight' => $tx['height'] ?? 0, 'time' => $tx['time']];
+                    }
+                }
+            }
+        }
+
+        return [201, json_encode($rows)];
+    });
+    $rig->http->route('POST', '/tx/multi', function (string $url, array $o) use ($rig) {
+        $out = [];
+        foreach ($o['json']['txsIds'] as $txid) {
+            $tx = $rig->chain->txs[$txid] ?? null;
+            if ($tx === null) {
+                $out[] = null;
+                continue;
+            }
+            $outputs = [];
+            foreach ($tx['outs'] as $i => [$addr, $sats]) {
+                $outputs[] = ['index' => $i, 'satoshis' => $sats, 'script' => '76a914' . Payment_Adapter_Bitcoinsv::addressToPubKeyHashHex($addr) . '88ac'];
+            }
+            $out[] = ['txid' => $txid, 'blockheight' => $tx['height'], 'blocktime' => $tx['time'], 'confirmations' => $tx['height'] === null ? 0 : max(1, $rig->chain->tip - $tx['height'] + 1), 'outputs' => $outputs, 'inputs' => []];
+        }
+
+        return [201, json_encode($out)];
+    });
+    $rig->http->route('GET', '/network/info', fn () => [200, json_encode(['blocks' => $rig->chain->tip])]);
+};
+
+$rig = $bitailsRig();
+$addr = $rig->row(130)['address'];
+$txid = $rig->pay($addr, 71_428_571, true);
+$takeDown($rig);
+$rig->advance(61);
+$rig->cache->deleteItem('bsv_gateway.tip.main');
+$rig->recheck();
+$rig->advance(61);
+$r = $rig->poll(130);
+assertTrue(count($rig->store->listOutputs((int) $rig->row(130)['id'])) === 1, 'A confirmed payment is read from Bitails while the other providers are down');
+assertEquals('paid', $r['state'], 'The confirmed payment settles through Bitails');
+assertEquals(1, count($rig->store->credits), 'One credit');
+
+$rig = $bitailsRig();
+$addr = $rig->row(130)['address'];
+$txid = $rig->pay($addr, 71_428_571, false);
+$rig->advance(61);
+$rig->poll(130);
+assertEquals(1, count($rig->store->listOutputs((int) $rig->row(130)['id'])), 'The unconfirmed payment was seen by WhatsOnChain');
+$stamp = (int) $rig->row(130)['last_check_ok_at'];
+$takeDown($rig);
+$rig->chain->drop($txid);
+$rig->advance(300);
+$rig->recheck();
+$out = $rig->store->listOutputs((int) $rig->row(130)['id']);
+assertTrue((int) $out[0]['present'] === 1 && $out[0]['missing_since'] === null, 'A Bitails answer does not mark an unconfirmed payment as gone');
+assertEquals($stamp, (int) $rig->row(130)['last_check_ok_at'], 'A Bitails-only answer does not stamp a good check');
+$rig->advance(61);
+$r = $rig->poll(130);
+assertTrue($r['delayed'] === true && $r['state'] === 'seen', 'The page shows the delay and keeps the payment');
+
+$rig = $bitailsRig();
+$rig->invoice(131);
+$takeDown($rig);
+$rig->html(131);
+assertTrue($rig->row(131) !== null, 'The address row exists');
+$view = $rig->pageData($rig->html(131));
+assertTrue($view['address'] === null && $view['msg'] === 'not_ready_chain', 'A Bitails-only answer cannot set the baseline: the page is not ready and shows no address');
+
+// A Bitails transaction answer that lists only part of the outputs never hides a payment.
+// The invoice is paid by output 150 of a 151-output transaction, as in a batch withdrawal.
+$cutRun = function (bool $cut): array {
+    $rig = new Rig(['chain_fallback' => '1']);
+    $rig->invoice(132);
+    $rig->html(132);
+    $addr = $rig->row(132)['address'];
+    $other = Payment_Adapter_Bitcoinsv::deriveAddressFromXpub(Rig::XPUB, 1, 0);
+    $outs = array_fill(0, 150, [$other, 1000]);
+    $outs[] = [$addr, 71_428_571];
+    $rig->chain->tip++;
+    $txid = $rig->chain->addTx($outs, $rig->chain->tip, $rig->now);
+    $rig->cache->deleteItem('bsv_gateway.tip.main');
+    $rig->chain->failNext('txs', '503', 1);
+    $rig->http->route('POST', 'bananablocks.com', fn () => [503, '']);
+    $rig->http->route('POST', '/tx/multi', function (string $url, array $o) use ($rig, $cut) {
+        $out = [];
+        foreach ($o['json']['txsIds'] as $id) {
+            $tx = $rig->chain->txs[$id];
+            $outputs = [];
+            foreach ($tx['outs'] as $i => [$a, $sats]) {
+                if ($cut && $i >= 100) {
+                    break;
+                }
+                $outputs[] = ['index' => $i, 'satoshis' => $sats, 'script' => '76a914' . Payment_Adapter_Bitcoinsv::addressToPubKeyHashHex($a) . '88ac', 'partialScript' => false];
+            }
+            $out[] = ['txid' => $id, 'blockheight' => $tx['height'], 'blocktime' => $tx['time'], 'confirmations' => 1,
+                'outputsCount' => count($tx['outs']), 'partialOutputs' => $cut, 'outputs' => $outputs,
+                'inputsCount' => 0, 'partialInputs' => false, 'inputs' => []];
+        }
+
+        return [201, json_encode($out)];
+    });
+    $rig->advance(61);
+    $rig->recheck();
+    $first = ['outputs' => count($rig->store->listOutputs((int) $rig->row(132)['id'])), 'nomatch' => in_array($txid, json_decode((string) $rig->row(132)['nomatch_txids'], true) ?: [], true)];
+    $rig->advance(300);
+    $rig->recheck();
+
+    return [$rig, $first];
+};
+[$rig, $first] = $cutRun(true);
+assertTrue($first['outputs'] === 0 && $first['nomatch'] === false, 'A Bitails answer with partialOutputs is not read: the transaction is not marked as paying nothing');
+assertEquals('paid', $rig->db->load('Invoice', 132)->status, 'On the next check WhatsOnChain gives the whole transaction and the invoice is paid');
+assertEquals(1, count($rig->store->credits), 'One credit');
+[$rig, $first] = $cutRun(false);
+assertTrue($first['outputs'] === 1, 'A complete Bitails transaction answer records the payment at once');
+assertEquals('paid', $rig->db->load('Invoice', 132)->status, 'and the invoice is paid');
+
+// When only Bitails answers, the wait between checks grows as for any other failure.
+$rig = new Rig(['chain_fallback' => '1']);
+$rig->invoice(133);
+$rig->html(133);
+$rig->pay($rig->row(133)['address'], 71_428_571, false);
+$rig->advance(21);
+$rig->poll(133);
+$takeDown($rig);
+$bitailsHistory = function () use ($rig): int {
+    return $rig->http->count('/address/history/multi');
+};
+$rig->advance(61);
+$v = $rig->poll(133);
+$row = $rig->row(133);
+assertTrue((int) $row['check_errors'] === 1 && (int) $row['next_check_at'] - $rig->now >= 30, 'A Bitails-only answer keeps the wait of a failed check');
+assertTrue($v['delayed'] === true && $v['retry_in'] >= 30, 'The page shows the delay and polls later');
+$start = $rig->now;
+$before = $bitailsHistory();
+$nextCron = $rig->now + 300;
+while ($rig->now - $start < 3600) {
+    $rig->advance(max(1, (int) $v['retry_in']));
+    if ($rig->now >= $nextCron) {
+        $rig->recheck();
+        $nextCron += 300;
+    }
+    $v = $rig->poll(133);
+}
+$calls = $bitailsHistory() - $before;
+assertTrue($calls <= 24, "One open page and a cron run every 5 minutes ask Bitails at most 24 times an hour (asked {$calls} times)");
+$out = $rig->store->listOutputs((int) $rig->row(133)['id']);
+assertTrue(count($out) === 1 && (int) $out[0]['present'] === 1, 'The unconfirmed payment stays recorded');
+
+$rig = new Rig(['chain_fallback' => '1']);
+$rig->invoice(134);
+$rig->html(134);
+$rig->db->load('Invoice', 134)->status = 'cancelled';
+$takeDown($rig);
+$rig->advance(30);
+$rig->poll(134);
+$row = $rig->row(134);
+assertTrue($row['state'] === 'open' && (int) $row['check_errors'] === 1 && (int) $row['next_check_at'] > $rig->now, 'A closed invoice is not closed on a Bitails-only answer, and the next check waits');
+$calls = $rig->http->count('/address/history/multi');
+$rig->advance(5);
+$rig->poll(134);
+assertEquals($calls, $rig->http->count('/address/history/multi'), 'No Bitails call before the wait is over');
+
+// A payment that dropped out of the answers blocks a new price, and the page offers none.
+$rig = new Rig(['chain_fallback' => '1']);
+$rig->invoice(135);
+$rig->html(135);
+$addr = $rig->row(135)['address'];
+$txid = $rig->pay($addr, 71_428_571, false);
+$rig->advance(21);
+$rig->poll(135);
+$rig->chain->drop($txid);
+$t0 = $rig->now;
+$v = null;
+while ($rig->now - $t0 < 1500) {
+    $rig->advance(20);
+    $v = $rig->poll(135);
+}
+$out = $rig->store->listOutputs((int) $rig->row(135)['id']);
+assertTrue((int) $out[0]['present'] === 0 && $v['state'] === 'expired', 'After 25 minutes without the payment in the answers the price is shown as expired');
+assertEquals(false, $v['can_requote'], 'No "Get a new price" button while a payment is recorded for the address');
+$quote = $rig->row(135)['quote_at'];
+$rig->adapter->pageStatus(135, callPrivate($rig->adapter, 'statusToken', 135, $addr), 'requote');
+assertEquals($quote, $rig->row(135)['quote_at'], 'A requote request changes nothing while a payment is recorded');
+
+// ---- Log line when no provider answers a cron pass ----
+$rig = new Rig(['chain_fallback' => '1']);
+$rig->invoice(140);
+$rig->html(140);
+$rig->http->route('POST', 'whatsonchain.com', fn () => [503, '']);
+$rig->http->route('POST', 'bananablocks.com', fn () => [503, '']);
+$rig->http->route('POST', 'bitails.io', fn () => [503, '']);
+$rig->advance(300);
+$rig->recheck();
+$lines = array_values(array_filter($rig->logger->lines, fn (string $l) => str_contains($l, 'no chain data provider answered')));
+assertEquals(1, count($lines), 'All providers down in a cron pass: one error line');
+assertTrue(str_starts_with($lines[0], 'error: Bitcoin SV (BSV): no chain data provider answered. Pending payments are checked again on the next cron run.'), 'The line says what happens next');
+$rig->advance(400);
+$rig->recheck();
+$lines = array_values(array_filter($rig->logger->lines, fn (string $l) => str_contains($l, 'no chain data provider answered')));
+assertEquals(1, count($lines), 'The line is written once an hour');
+$rig->advance(3700);
+$rig->recheck();
+$lines = array_values(array_filter($rig->logger->lines, fn (string $l) => str_contains($l, 'no chain data provider answered')));
+assertEquals(2, count($lines), 'After an hour it is written again');

@@ -1,0 +1,31 @@
+name: CI
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        php-version: ['8.3', '8.4', '8.5']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: ${{ matrix.php-version }}
+          extensions: gmp, zip, dom
+          coverage: none
+      - name: Lint
+        run: |
+          php -l Bitcoinsv.php
+          php -l bin/build-zip.php
+          for f in module/Service.php module/Api/*.php; do php -l "$f"; done
+          for f in tests/*.php; do php -l "$f"; done
+      - name: Tests
+        run: php tests/run.php
+      - name: Build release ZIP
+        run: php bin/build-zip.php
