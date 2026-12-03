@@ -21,12 +21,12 @@ Tested on FOSSBilling 0.8.9 with PHP 8.3 and MySQL 8.4.
 
 ## Install and connect FOSSBilling
 
-1. Copy the files of the release ZIP to `library/Payment/Adapter/Bitcoinsv/` in your FOSSBilling folder.
+1. In the admin area, open Extensions, find Bitcoin SV (BSV) and click Install. You can also copy the files of the release ZIP by hand to `library/Payment/Adapter/Bitcoinsv/` in your FOSSBilling folder.
 2. In the admin area, open System, Payment Gateways, New Payment Gateway, and install Bitcoinsv.
 3. Open the gateway, paste your xpub, tick Enabled and click Update Gateway.
 4. Press Test setup. Setup is complete when no line has a cross. The line "Addresses" shows the first address of your wallet (m/0/0) and the address the next invoice gets. Compare them with your wallet. To check the xpub, you can also paste the first receiving address of your wallet into the field above the button.
 
-The gateway copies its small companion module to `modules/Bitcoinsv` when you open the gateway page. Test setup activates the module if it is not active yet. The first BSV payment page does the same. The module checks pending payments each time FOSSBilling's cron job runs, so you add no cron line of your own. It also answers the status requests of the payment page. If the copy fails, the gateway page shows the reason. Then copy the folder `module/` of this gateway to `modules/Bitcoinsv` by hand and reload the page.
+The gateway copies its small companion module to `modules/Bitcoinsv` when you open the gateway page. Test setup activates the module if it is not active yet. The first BSV payment page does this once. If you deactivate the module later, customers see a waiting message until you activate it again. The module checks pending payments each time FOSSBilling's cron job runs, so you add no cron line of your own. It also answers the status requests of the payment page. If the copy fails, the gateway page shows the reason. Then copy the folder `module/` of this gateway to `modules/Bitcoinsv` by hand and reload the page.
 
 ## Settings
 
@@ -80,12 +80,14 @@ Test Mode gives invoices testnet addresses and needs a tpub. Use it on a copy of
 
 All calls come from your server. The customer's browser calls none of these services, and no personal data of the customer is sent. The QR code is made on your server.
 
-- WhatsOnChain (api.whatsonchain.com): the gateway reads payments, transactions and the block height from it. It receives your server's IP address, the invoice addresses and transaction ids, and the WhatsOnChain API key if you set one. It is also the last source for the USD exchange rate.
-- BananaBlocks (bananablocks.com): the same chain data as WhatsOnChain, when you choose it first or when the fallback is on. It receives the same data, and its own API key if you set one. It is not used for exchange rates.
+- WhatsOnChain (api.whatsonchain.com): the gateway reads payments, transactions and the block height from it. It receives your server's IP address, the invoice addresses and transaction ids, and the WhatsOnChain API key if you set one. It is also the second source for the USD exchange rate.
+- BananaBlocks (bananablocks.com): the same chain data as WhatsOnChain, when you choose it first or when the fallback is on. It receives the same data, and its own API key if you set one. It is also the first source for exchange rates in USD, EUR, GBP, CAD, AUD, JPY and CNY, whatever provider you choose. For exchange rates it receives your server's IP address, the currency code of the invoice and its API key if you set one.
 - Bitails (api.bitails.io): the gateway reads confirmed payments and transactions from it when the fallback is on. It receives the same data, and its own API key if you set one.
-- CoinGecko (api.coingecko.com) and CoinPaprika (api.coinpaprika.com): exchange rates. They receive your server's IP address and the currency code of the invoice.
+- CoinGecko (api.coingecko.com): the last source for exchange rates, and the only one for other currencies. It receives your server's IP address and the currency code of the invoice. When CoinGecko set the price, the payment page shows "Powered by CoinGecko" under the exchange rate, with a link to coingecko.com, as CoinGecko's API terms require.
 
 With the fallback off, only the provider you chose receives invoice addresses.
+
+If no source has a price in the currency of an invoice, the payment page shows a waiting message and no address, and FOSSBilling's log says so once an hour. The customer can still pay with another payment method.
 
 ## Development
 

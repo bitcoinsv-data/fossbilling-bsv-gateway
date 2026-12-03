@@ -56,6 +56,17 @@ assertTrue($size !== false && $size[2] === IMAGETYPE_PNG && $size[0] === 256 && 
 $tile = getimagesizefromstring((string) $zip->getFromName('bitcoinsv.png'));
 assertTrue($tile !== false && $tile[2] === IMAGETYPE_PNG && $tile[0] === 96 && $tile[1] === 96, 'bitcoinsv.png is a PNG of 96 x 96');
 assertEquals('48px', Payment_Adapter_Bitcoinsv::getConfig()['logo']['width'], 'The tile logo is shown at 48 px');
+
+// The version of the first CHANGELOG heading is the manifest version
+$changelog = (string) $zip->getFromName('CHANGELOG.md');
+assertTrue(preg_match('/^## (\d+\.\d+\.\d+) \(\d{4}-\d{2}-\d{2}\)$/m', $changelog, $heading) === 1 && $heading[1] === $manifest['version'], 'The manifest version equals the version of the first CHANGELOG heading');
+
+// The removed rate source appears in no shipped file
+foreach ($names as $name) {
+    if (!str_ends_with($name, '.png')) {
+        assertTrue(stripos((string) $zip->getFromName($name), 'coinpaprika') === false, "No mention of the removed rate source in {$name}");
+    }
+}
 $zip->close();
 
 // A ZIP built from a folder with the old upper-case file name fails the same check

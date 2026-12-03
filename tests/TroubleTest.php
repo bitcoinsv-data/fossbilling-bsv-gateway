@@ -253,8 +253,8 @@ assertTrue(str_contains($dbal->calls[count($dbal->calls) - 1], 'RELEASE_LOCK'), 
 // ---- API: CoinGecko is left alone after 429 or 5xx ------------------------------------------------------------------
 [$api, $http, $cache, $t] = apiRig();
 $http->route('GET', 'coingecko.com', fn () => [429, '', ['Retry-After' => 60]]);
-$http->route('GET', 'coinpaprika.com', fn () => [500, '']);
-$http->route('GET', '/exchangerate', fn () => [500, '']);
+$http->route('GET', 'bananablocks.com', fn () => [500, '']);
+$http->route('GET', 'api.whatsonchain.com/v1/bsv/main/exchangerate', fn () => [500, '']);
 for ($i = 0; $i < 8; $i++) {
     $api->rate('USD');
     $t->now += 16;
@@ -262,7 +262,8 @@ for ($i = 0; $i < 8; $i++) {
 assertEquals(1, $http->count('coingecko'), 'After a 429, CoinGecko is asked once in 2 minutes even when no source answers');
 [$api, $http, $cache, $t] = apiRig();
 $http->route('GET', 'coingecko.com', fn () => [429, '', ['Retry-After' => 300]]);
-$http->route('GET', 'coinpaprika.com', fn () => [200, '{"quotes":{"USD":{"price":13.5}}}']);
+$http->route('GET', 'bananablocks.com', fn () => [500, '']);
+$http->route('GET', 'api.whatsonchain.com/v1/bsv/main/exchangerate', fn () => [500, '']);
 $api->rate('USD');
 $t->now += 130;
 $cache->deleteItem('bsv_gateway.rate.USD');

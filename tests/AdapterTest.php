@@ -79,7 +79,7 @@ $html2 = $rig->html(10);
 assertEquals(5, (int) $rig->row(10)['addr_index'], 'The same invoice keeps its address');
 $rig->html(11);
 assertEquals(6, (int) $rig->row(11)['addr_index'], 'Next invoice gets the next index');
-assertEquals(1, $rig->http->count('coingecko'), 'One rate call serves both invoices (cache)');
+assertEquals(1, $rig->http->count('bananablocks.com/api/v1/exchangerate'), 'One rate call serves both invoices (cache)');
 
 // A lower start index later is ignored; a new xpub starts again at its own offset
 $rig2 = new Rig(['start_index' => '3']);
@@ -131,7 +131,7 @@ $html = $rig->html(30);
 foreach (['id="bsv-pay"', 'id="bsv-pay-data"', 'credentials: \'omit\'', 'class="card"', 'alert alert-warning', 'Send only Bitcoin SV (BSV) to this address. Do not send BTC or BCH.', 'role="status"'] as $needle) {
     assertTrue(str_contains($html, $needle), "Page contains: {$needle}");
 }
-assertTrue(!str_contains($html, 'api.whatsonchain.com') && !str_contains($html, 'coingecko'), 'The browser never calls a data API');
+assertTrue(!str_contains($html, 'api.whatsonchain.com') && !str_contains($html, 'api.coingecko.com'), 'The browser never calls a data API');
 $data = $rig->pageData($html);
 assertEquals('/api/guest/bitcoinsv/payment_status', $data['poll'], 'The page polls the guest API of the companion module');
 assertTrue($data['poll_body']['gateway_id'] === 3 && $data['poll_body']['invoice_id'] === 30 && strlen($data['poll_body']['token']) === 32, 'The poll body carries gateway, invoice and token');
@@ -285,3 +285,57 @@ assertEquals(4, (int) $rig->row(80)['check_errors'], 'Four errors in a row count
 $rig->advance(241);
 $rig->poll(80);
 assertEquals(0, (int) $rig->row(80)['check_errors'], 'Recovery resets the error count');
+
+// ---- Exchange rate source: quote_source and the CoinGecko attribution -------------------------------------------------
+$attrOf = static function (string $html): string {
+    return preg_match('#<div id="bsv-pay-attr"[^>]*>.*?</div>#s', $html, $m) === 1 ? $m[0] : '';
+};
+
+$rig = new Rig();
+$rig->invoice(70);
+$html = $rig->html(70);
+assertEquals('bananablocks', $rig->row(70)['quote_source'], 'A new quote stores BananaBlocks as its source');
+$attr = $attrOf($html);
+assertTrue($attr !== '' && str_contains($attr, ' hidden') && str_contains($attr, 'display:none'), 'BananaBlocks source: the attribution element is present but hidden');
+assertEquals(1, substr_count($attr, 'style='), 'The hidden attribution element has one style attribute');
+assertEquals(null, $rig->pageData($html)['powered_by'], 'BananaBlocks source: powered_by is null');
+assertEquals(1, substr_count($html, 'id="bsv-pay-attr"'), 'One attribution element only');
+
+$rig = new Rig();
+$rig->bbRate = false;
+$rig->invoice(71);
+$html = $rig->html(71);
+assertEquals('coingecko', $rig->row(71)['quote_source'], 'A new quote from CoinGecko stores coingecko as its source');
+$attr = $attrOf($html);
+assertTrue($attr !== '' && !str_contains($attr, 'hidden') && !str_contains($attr, 'display:none'), 'CoinGecko source: the attribution is visible');
+assertTrue(str_contains($attr, 'Powered by <a href="https://www.coingecko.com"') && str_contains($attr, '>CoinGecko</a>'), 'The attribution reads Powered by CoinGecko and links to coingecko.com');
+assertTrue(str_contains($attr, 'rel="noopener noreferrer"') && str_contains($attr, 'target="_blank"'), 'The attribution link opens safely in a new tab');
+assertTrue(str_contains($attr, 'font-size:14px') && !str_contains($attr, 'small') && !str_contains($attr, 'text-muted'), 'The attribution is 14 px and not muted or small');
+assertEquals(1, substr_count($html, 'id="bsv-pay-attr"'), 'One attribution element only, also with CoinGecko');
+assertEquals('coingecko', $rig->pageData($html)['powered_by'], 'CoinGecko source: powered_by is coingecko');
+assertTrue(str_contains($html, "show(\$('bsv-pay-attr'), v.powered_by === 'coingecko');"), 'The page script shows or hides the attribution on every update');
+assertEquals('coingecko', $rig->poll(71)['powered_by'], 'The status answer carries powered_by');
+assertTrue(!str_contains($html, 'api.coingecko.com'), 'The page never calls the CoinGecko API');
+// The attribution sits directly after the rate line, inside the payment details
+assertTrue(preg_match('#id="bsv-pay-rate">[^<]*</div><div id="bsv-pay-attr"#', $html) === 1, 'The attribution follows the rate line');
+
+// No price source: the page waits, also for a currency only CoinGecko could serve
+$rig = new Rig();
+$rig->invoice(72, 10.0, ['currency' => 'CHF']);
+$rig->rates = [];
+$html = $rig->html(72);
+$view = $rig->pageData($html);
+assertTrue($view['state'] === 'not_ready' && $view['msg'] === 'not_ready_rate' && $view['address'] === null && !str_contains($html, Rig::ADDR0), 'CHF without a price: preparing, no address');
+assertEquals(null, $view['powered_by'], 'No price: no attribution');
+assertEquals(0, $rig->http->count('bananablocks.com/api/v1/exchangerate'), 'CHF never asks BananaBlocks');
+assertTrue(count(array_filter($rig->logger->lines, static fn (string $l): bool => str_contains($l, 'no exchange rate source has a BSV price in CHF'))) === 1, 'The missing price is logged once');
+$rig->rates = ['CHF' => 12.0];
+$rig->setRate(12.0, 'CHF');
+$rig->advance(61);
+$html = $rig->html(72);
+assertEquals('coingecko', $rig->row(72)['quote_source'], 'A currency BananaBlocks does not list is priced by CoinGecko');
+assertTrue(str_contains($html, Rig::ADDR0) && !str_contains($attrOf($html), 'hidden'), 'CHF with a CoinGecko price: address and attribution shown');
+
+// The schema key moved to v3 so that a shop that updates adds quote_source
+assertTrue(str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), 'bsv_gateway.schema.v3') && !str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), 'bsv_gateway.schema.v2'), 'The schema cache key is v3');
+assertTrue(str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), 'ADD COLUMN `quote_source` VARCHAR(20) NULL AFTER `quote_rate`'), 'The migration adds quote_source');

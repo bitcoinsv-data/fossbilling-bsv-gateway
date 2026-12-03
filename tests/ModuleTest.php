@@ -28,7 +28,7 @@ class ModuleRig
     public array $rows = [];
     public array $adapters = [];
     public array $logged = [];
-    public array $dbal = ['ext' => ['status' => 'installed', 'version' => '1.0.0'], 'hook' => 1];
+    public array $dbal = ['ext' => ['status' => 'installed', 'version' => '1.0.1'], 'hook' => 1];
     public ?string $lastCron = '2026-11-30 10:00:00';
 
     public function __construct(array $config = [])
@@ -88,32 +88,18 @@ class ModuleRig
         $original = $this->rig->di['mod_service'];
         $this->rig->di['mod_service'] = function (string $mod, ?string $sub = null) use ($self, $original) {
             if (strtolower($mod . '/' . ($sub ?? '')) === 'system/') {
-                return new class($self) {
-                    public function __construct(private ModuleRig $m)
-                    {
-                    }
+                $self->rig->system->cron = $self->lastCron;
 
-                    public function getParamValue(string $k): ?string
-                    {
-                        return $this->m->lastCron;
-                    }
-                };
+                return $self->rig->system;
             }
 
             return $original($mod, $sub);
         };
         $this->di['mod_service'] = function (string $mod, ?string $sub = null) use ($self) {
             if (strtolower($mod . '/' . ($sub ?? '')) === 'system/') {
-                return new class($self) {
-                    public function __construct(private ModuleRig $m)
-                    {
-                    }
+                $self->rig->system->cron = $self->lastCron;
 
-                    public function getParamValue(string $k): ?string
-                    {
-                        return $this->m->lastCron;
-                    }
-                };
+                return $self->rig->system;
             }
 
             return new class($self) {
@@ -250,7 +236,7 @@ assertEquals([], $r['error'], 'No error when the setup is complete');
 $names = array_column($r['checks'], 'name');
 assertEquals(['Module', 'Cron', 'xpub', 'Addresses', 'Your address', 'WhatsOnChain', 'BananaBlocks', 'Bitails'], $names, 'One line per item, providers in the order used, then the unused ones');
 $byName = array_column($r['checks'], null, 'name');
-assertTrue($byName['Module']['ok'] === true && str_contains($byName['Module']['message'], 'version 1.0.0'), 'Module line: active and version');
+assertTrue($byName['Module']['ok'] === true && str_contains($byName['Module']['message'], 'version 1.0.1'), 'Module line: active and version');
 assertTrue($byName['Cron']['ok'] === true && str_contains($byName['Cron']['message'], '2026-11-30 10:00:00'), 'Cron line: hooked and last run');
 assertTrue($byName['xpub']['ok'] === true, 'xpub line: valid');
 assertTrue($byName['Addresses']['ok'] === null && str_contains($byName['Addresses']['message'], Rig::ADDR0), 'Addresses line shows m/0/0');
@@ -589,3 +575,134 @@ $rig->advance(3700);
 $rig->recheck();
 $lines = array_values(array_filter($rig->logger->lines, fn (string $l) => str_contains($l, 'no chain data provider answered')));
 assertEquals(2, count($lines), 'After an hour it is written again');
+
+// ---- Module activation: the first time only --------------------------------------------------------------------------
+$auto = Payment_Adapter_Bitcoinsv::MODULE_AUTO_PARAM;
+$bundledVersion = (string) $bundled['version'];
+$setCopyError = static function (?string $message): void {
+    (new ReflectionProperty(Payment_Adapter_Bitcoinsv::class, 'moduleError'))->setValue(null, $message);
+};
+$fresh = static function (): Rig {
+    $rig = new Rig();
+    $rig->db->models['Extension'] = [];
+    $rig->system->params = [];
+
+    return $rig;
+};
+$offLines = static fn (Rig $rig): int => count(array_filter($rig->logger->lines, static fn (string $l): bool => str_contains($l, 'the companion module is not active')));
+
+assertEquals('bsv_gateway_module_auto', $auto, 'The setting has the agreed name');
+assertEquals($auto, Box\Mod\Bitcoinsv\Service::MODULE_AUTO_PARAM, 'Adapter and module use the same setting name');
+
+// (1) no row, no setting: the first time
+$rig = $fresh();
+assertTrue(callPrivate($rig->adapter, 'ensureInstalled') === true, 'First time: the module counts as active');
+$ext = $rig->db->findOne('Extension', '', ['mod', 'bitcoinsv']);
+assertTrue($ext !== null && $ext->status === 'installed' && $ext->version === $bundledVersion, 'First time: the row is created installed at the bundled version');
+assertEquals(1, $rig->hook->connects, 'First time: the cron listener is connected once');
+assertTrue(($rig->system->params[$auto] ?? '') !== '', 'First time: the setting is set');
+
+// (2) no row, setting set: an admin turned the module off
+$rig = $fresh();
+$rig->system->params[$auto] = '2026-12-01 10:00:00';
+assertTrue(callPrivate($rig->adapter, 'ensureInstalled') === false, 'Module off: not active');
+assertEquals(null, $rig->db->findOne('Extension', '', ['mod', 'bitcoinsv']), 'Module off: no row is written');
+assertEquals(0, $rig->hook->connects, 'Module off: no listener is connected');
+assertEquals(1, $offLines($rig), 'Module off: one log line');
+assertTrue(in_array('error: Bitcoin SV (BSV): the companion module is not active. Activate it under Extensions or press Test setup.', $rig->logger->lines, true), 'The log line has the agreed words');
+callPrivate($rig->adapter, 'ensureInstalled');
+$rig->advance(1800);
+callPrivate($rig->adapter, 'ensureInstalled');
+assertEquals(1, $offLines($rig), 'Module off: no more lines within the hour');
+$rig->advance(1801);
+callPrivate($rig->adapter, 'ensureInstalled');
+assertEquals(2, $offLines($rig), 'Module off: the line comes again after an hour');
+
+// (3) row installed at an older version
+$rig = $fresh();
+$rig->db->put('Extension', (object) ['id' => 1, 'type' => 'mod', 'name' => 'bitcoinsv', 'status' => 'installed', 'version' => '1.0.0']);
+assertTrue(callPrivate($rig->adapter, 'ensureInstalled') === true, 'Older version: active');
+assertEquals($bundledVersion, $rig->db->findOne('Extension', '', ['mod', 'bitcoinsv'])->version, 'Older version: the new version is written');
+assertEquals(1, $rig->hook->connects, 'Older version: listeners connected once');
+assertTrue(($rig->system->params[$auto] ?? '') !== '', 'Older version: the setting is set when it was empty');
+
+// (4) row installed at the same version
+$rig = $fresh();
+$rig->db->put('Extension', (object) ['id' => 1, 'type' => 'mod', 'name' => 'bitcoinsv', 'status' => 'installed', 'version' => $bundledVersion]);
+$rig->system->params[$auto] = '2026-12-01 10:00:00';
+assertTrue(callPrivate($rig->adapter, 'ensureInstalled') === true, 'Same version: active');
+assertEquals(0, $rig->hook->connects, 'Same version: nothing is written, no connect');
+assertEquals('2026-12-01 10:00:00', $rig->system->params[$auto], 'Same version: the setting is left alone');
+
+// (5) row with another status
+$rig = $fresh();
+$rig->db->put('Extension', (object) ['id' => 1, 'type' => 'mod', 'name' => 'bitcoinsv', 'status' => 'disabled', 'version' => '1.0.0']);
+assertTrue(callPrivate($rig->adapter, 'ensureInstalled') === false, 'Another status: not active');
+$ext = $rig->db->findOne('Extension', '', ['mod', 'bitcoinsv']);
+assertTrue($ext->status === 'disabled' && $ext->version === '1.0.0' && $rig->hook->connects === 0, 'Another status: the row is not changed');
+
+// (6) the file copy failed and there is no row
+$rig = $fresh();
+$setCopyError('could not write Service.php');
+assertTrue(callPrivate($rig->adapter, 'ensureInstalled') === false, 'Copy failed, no row: not active');
+assertEquals(null, $rig->db->findOne('Extension', '', ['mod', 'bitcoinsv']), 'Copy failed, no row: no row is written');
+assertTrue(!isset($rig->system->params[$auto]), 'Copy failed, no row: the setting stays empty');
+assertEquals(1, $offLines($rig), 'Copy failed, no row: one log line');
+$setCopyError(null);
+
+// A failing database: logged once an hour, not thrown
+$rig = $fresh();
+$rig->di['db'] = new class {
+    public function findOne(): never
+    {
+        throw new RuntimeException('database gone');
+    }
+};
+assertTrue(callPrivate($rig->adapter, 'ensureInstalled') === false, 'An exception: not active');
+assertTrue(count(array_filter($rig->logger->lines, static fn (string $l): bool => str_contains($l, 'could not be activated: database gone'))) === 1, 'An exception is logged');
+$setCopyError(null);
+
+// Row busy with another request: not active for this request, nothing written
+$rig = $fresh();
+$rig->store->busy['fb:bsv:module'] = true;
+assertTrue(callPrivate($rig->adapter, 'ensureInstalled') === false && $rig->db->findOne('Extension', '', ['mod', 'bitcoinsv']) === null, 'Lock held by another request: no row, not active');
+
+// Pages with the module off
+$rig = $fresh();
+$rig->system->params[$auto] = '2026-12-01 10:00:00';
+$rig->invoice(300);
+$html = $rig->html(300);
+$view = $rig->pageData($html);
+assertTrue($view['state'] === 'not_ready' && $view['address'] === null && $view['qr'] === null, 'Module off: Preparing your payment, no address, no QR');
+assertTrue(!str_contains($html, Rig::ADDR0) && ($view['poll'] ?? '') === '' && !isset($view['poll_body']), 'Module off: no address in the page and no poll data');
+assertEquals([], $rig->store->invoices, 'Module off: no invoice row is created');
+assertEquals(null, $rig->db->findOne('Extension', '', ['mod', 'bitcoinsv']), 'Module off: the page does not turn the module on');
+$rig->invoice(301, 10.0, ['status' => 'paid']);
+$paid = $rig->pageData($rig->html(301));
+assertEquals('closed', $paid['state'], 'Module off: a paid invoice still shows the paid view');
+assertEquals('closed_paid', $paid['msg'], 'Module off: the paid message is Invoice paid');
+
+// Module service: install() and the cron hook
+$sys = new FakeSystem();
+$di = new Pimple\Container();
+$di['mod_service'] = fn (string $mod, ?string $sub = null) => $sys;
+$di['logger'] = new FakeLogger();
+$di['cache'] = (new Rig())->cache;
+$service = new Box\Mod\Bitcoinsv\Service();
+$service->setDi($di);
+assertTrue($service->install() === true, 'install() returns true');
+assertTrue(($sys->params[$auto] ?? '') !== '', 'install() sets the setting');
+$sys2 = new FakeSystem();
+$sys2->throws = true;
+$di['mod_service'] = fn (string $mod, ?string $sub = null) => $sys2;
+assertTrue($service->install() === true, 'install() returns true even when the system service throws');
+assertTrue((new Box\Mod\Bitcoinsv\Service())->install() === true, 'install() returns true without a container');
+
+$m = new ModuleRig();
+$m->rig->system->params = [];
+Box\Mod\Bitcoinsv\Service::onAfterAdminCronRun(new Box_Event($m->di));
+assertTrue(($m->rig->system->params[$auto] ?? '') !== '', 'The cron hook sets the setting when it is empty');
+$m->rig->system->params[$auto] = '2026-12-01 10:00:00';
+Box\Mod\Bitcoinsv\Service::onAfterAdminCronRun(new Box_Event($m->di));
+assertEquals('2026-12-01 10:00:00', $m->rig->system->params[$auto], 'The cron hook leaves the setting when it is set');
+assertTrue((new Box\Mod\Bitcoinsv\Service())->uninstall() && ($m->rig->system->params[$auto] ?? '') !== '', 'uninstall() keeps the setting');

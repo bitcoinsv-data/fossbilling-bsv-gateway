@@ -599,9 +599,29 @@ class FakeDb
 
     public function store(object $model): int
     {
+        if (isset($model->__type) && (int) ($model->id ?? 0) === 0) {
+            $model->id = count($this->models[$model->__type] ?? []) + 1;
+        }
         $this->models[$this->typeOf($model)][(int) $model->id] = $model;
 
         return (int) $model->id;
+    }
+
+    /** Only the Extension lookup of the module activation is needed: type and name. */
+    public function findOne(string $type, string $sql, array $params = []): ?object
+    {
+        foreach ($this->models[$type] ?? [] as $m) {
+            if ($type === 'Extension' && ($m->type ?? null) === ($params[0] ?? null) && ($m->name ?? null) === ($params[1] ?? null)) {
+                return $m;
+            }
+        }
+
+        return null;
+    }
+
+    public function dispense(string $type): object
+    {
+        return (object) ['__type' => $type, 'id' => 0];
     }
 
     public function trash(object $model): void
@@ -622,6 +642,45 @@ class FakeDb
         }
 
         return $model->__type ?? 'Transaction';
+    }
+}
+
+/** FOSSBilling's system service: key and value settings. */
+class FakeSystem
+{
+    public array $params = [];
+    public bool $throws = false;
+    public ?string $cron = null;
+
+    public function getParamValue(string $key, mixed $default = null): mixed
+    {
+        if ($this->throws) {
+            throw new RuntimeException('system service down');
+        }
+        if ($key === 'last_cron_exec') {
+            return $this->cron ?? $default;
+        }
+
+        return $this->params[$key] ?? $default;
+    }
+
+    public function setParamValue(string $key, mixed $value, bool $createIfNotExists = true): void
+    {
+        if ($this->throws) {
+            throw new RuntimeException('system service down');
+        }
+        $this->params[$key] = (string) $value;
+    }
+}
+
+/** FOSSBilling's hook service: counts the connections of module listeners. */
+class FakeHook
+{
+    public int $connects = 0;
+
+    public function batchConnect(string $mod): void
+    {
+        $this->connects++;
     }
 }
 
@@ -731,9 +790,15 @@ class Rig
     public FakeInvoiceService $invoiceService;
     public FakeClientService $clientService;
     public FakeTransactionService $txService;
+    public FakeSystem $system;
+    public FakeHook $hook;
     public Payment_Adapter_Bitcoinsv $adapter;
     public int $now = 1_800_000_000;
     public array $rates = ['USD' => 14.0];
+    /** Whether the fake BananaBlocks rate route answers (it serves the same rates as $rates). */
+    public bool $bbRate = true;
+    /** Whether the fake WhatsOnChain rate route answers. */
+    public bool $wocRate = false;
 
     public const XPUB = 'xpub6DSnuwAMMBJWm4XLXkTedi9j3yWFC7SNrD8AqNcgrCa79pZYYjGjSRJ1KTj9XqpCJt7JEfzaioWenqahJus47TCpxZvKtQK17GDMyFV44dM';
     public const ADDR0 = '1NuJN3KFU3L18DM4aH667FzYF81JzCAUYa';
@@ -754,6 +819,8 @@ class Rig
         $this->invoiceService = new FakeInvoiceService($this->db);
         $this->clientService = new FakeClientService($this->store);
         $this->txService = new FakeTransactionService($this->db);
+        $this->system = new FakeSystem();
+        $this->hook = new FakeHook();
         $this->installRates();
 
         $this->di['db'] = $this->db;
@@ -764,10 +831,16 @@ class Rig
             'invoice/' => $this->invoiceService,
             'invoice/transaction' => $this->txService,
             'client/' => $this->clientService,
+            'system/' => $this->system,
+            'hook/' => $this->hook,
             default => throw new RuntimeException('no service ' . $mod),
         };
 
         $this->db->put('Client', (object) ['id' => 1]);
+        // Default: the companion module is installed at the bundled version and was seen active once.
+        $bundled = json_decode((string) file_get_contents(__DIR__ . '/../module/manifest.json'), true);
+        $this->db->put('Extension', (object) ['id' => 1, 'type' => 'mod', 'name' => 'bitcoinsv', 'status' => 'installed', 'version' => (string) $bundled['version']]);
+        $this->system->params[Payment_Adapter_Bitcoinsv::MODULE_AUTO_PARAM] = '2026-12-01 10:00:00';
         $config += [
             'xpub' => self::XPUB, 'gateway_id' => $gatewayId, 'woc_api_key' => 'test-key', 'chain_fallback' => '0', 'notify_url' => 'http://billing.test/ipn.php?gateway_id=' . $gatewayId,
             'thankyou_url' => 'http://billing.test/thanks', 'return_url' => 'http://billing.test/return',
@@ -792,8 +865,21 @@ class Rig
 
             return [200, '{}'];
         });
-        $this->http->route('GET', 'coinpaprika.com', fn () => [404, '']);
-        $this->http->route('GET', '/exchangerate', fn () => [404, '']);
+        // BananaBlocks first for its seven currencies, with a fresh updated_at, 400 for the others.
+        $this->http->route('GET', 'bananablocks.com/api/v1/exchangerate', function (string $url) {
+            $cur = strtoupper(preg_match('/currency=([a-zA-Z]+)/', $url, $m) ? $m[1] : 'USD');
+            if (!in_array($cur, ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY', 'CNY'], true)) {
+                return [400, '{"error":"unsupported currency"}'];
+            }
+            if (!$this->bbRate || !isset($this->rates[$cur])) {
+                return [503, ''];
+            }
+
+            return [200, json_encode(['currency' => $cur, 'rate' => $this->rates[$cur], 'updated_at' => gmdate('Y-m-d\TH:i:s\Z', $this->now)])];
+        });
+        $this->http->route('GET', 'api.whatsonchain.com/v1/bsv/main/exchangerate', function () {
+            return isset($this->rates['USD']) && $this->wocRate ? [200, json_encode(['rate' => $this->rates['USD'], 'time' => $this->now, 'currency' => 'USD'])] : [404, ''];
+        });
     }
 
     public function setRate(float $rate, string $currency = 'USD'): void

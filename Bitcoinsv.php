@@ -415,38 +415,83 @@ class Payment_Adapter_Bitcoinsv
         return is_array($manifest) ? (string) ($manifest['version'] ?? '0') : '0';
     }
 
-    /**
-     * Copies the module, marks it installed and connects its cron hook. Only inside FOSSBilling.
-     */
-    private function ensureInstalled(): void
+    /** System setting that records the first time the module was seen active. */
+    public const MODULE_AUTO_PARAM = 'bsv_gateway_module_auto';
+
+    private function moduleAutoIsSet(): bool
     {
-        if (!defined('PATH_MODS')) {
-            return;
-        }
-        self::ensureModuleFiles();
-        if (self::$moduleError !== null) {
-            return;
-        }
+        $value = $this->di['mod_service']('system')->getParamValue(self::MODULE_AUTO_PARAM, null);
+
+        return $value !== null && trim((string) $value) !== '';
+    }
+
+    private function moduleAutoSet(): void
+    {
+        $this->di['mod_service']('system')->setParamValue(self::MODULE_AUTO_PARAM, date('Y-m-d H:i:s'), true);
+    }
+
+    /**
+     * Copies the bundled module files inside FOSSBilling. The module is switched on automatically
+     * only the first time. After that the admin's choice stands: when the module row is gone
+     * (Deactivate removes it), nothing is written and the payment page waits.
+     * Returns whether the module is active. Never throws.
+     */
+    private function ensureInstalled(): bool
+    {
         try {
+            if (defined('PATH_MODS')) {
+                self::ensureModuleFiles();
+            }
+            $copyFailed = self::$moduleError !== null;
             $version = self::bundledModuleVersion();
             $db = $this->di['db'];
             $ext = $db->findOne('Extension', 'type = ? AND name = ?', ['mod', self::MODULE_ID]);
-            $changed = false;
-            if (!$ext) {
+            $isSet = $this->moduleAutoIsSet();
+
+            if ($ext) {
+                if (!$isSet) {
+                    $this->moduleAutoSet();
+                }
+                if ((string) $ext->status !== 'installed') {
+                    return false;
+                }
+                if (!$copyFailed && (string) $ext->version !== $version) {
+                    $ext->version = $version;
+                    $db->store($ext);
+                    $this->di['mod_service']('hook')->batchConnect(self::MODULE_ID);
+                }
+
+                return true;
+            }
+
+            if ($isSet || $copyFailed) {
+                $this->logModuleOff();
+
+                return false;
+            }
+
+            $locked = $this->store()->lock('fb:bsv:module', 0);
+            if (!$locked) {
+                return false;
+            }
+            try {
+                $ext = $db->findOne('Extension', 'type = ? AND name = ?', ['mod', self::MODULE_ID]);
+                if ($ext) {
+                    return (string) $ext->status === 'installed';
+                }
                 $ext = $db->dispense('Extension');
                 $ext->type = 'mod';
                 $ext->name = self::MODULE_ID;
-                $changed = true;
-            }
-            if ($ext->status !== 'installed' || (string) $ext->version !== $version) {
                 $ext->status = 'installed';
                 $ext->version = $version;
-                $changed = true;
-            }
-            if ($changed) {
                 $db->store($ext);
                 $this->di['mod_service']('hook')->batchConnect(self::MODULE_ID);
+                $this->moduleAutoSet();
+            } finally {
+                $this->store()->unlock('fb:bsv:module');
             }
+
+            return true;
         } catch (\Throwable $e) {
             self::$moduleError = 'the module could not be activated (' . $e->getMessage() . ')';
             // This runs for a customer, so the admin sees the reason in the log, at most once an hour.
@@ -455,6 +500,17 @@ class Payment_Adapter_Bitcoinsv
                 $api->cachePut('bsv_gateway.module.fail', 1, 3600);
                 $this->log('error', 'Bitcoin SV (BSV): the companion module could not be activated: %s', $e->getMessage());
             }
+
+            return false;
+        }
+    }
+
+    private function logModuleOff(): void
+    {
+        $api = $this->api();
+        if ($api->cacheGet('bsv_gateway.module.off') === null) {
+            $api->cachePut('bsv_gateway.module.off', 1, 3600);
+            $this->log('error', 'Bitcoin SV (BSV): the companion module is not active. Activate it under Extensions or press Test setup.');
         }
     }
 
@@ -764,7 +820,7 @@ HTML;
             throw new Payment_Exception('Bitcoin SV (BSV) payments do not support subscriptions.', null, self::CODE_SUBSCRIPTION);
         }
 
-        $this->ensureInstalled();
+        $active = $this->ensureInstalled();
         $this->store()->ensureSchema();
         $invoice = $this->di['db']->getExistingModelById('Invoice', $invoice_id);
         $status = (string) $invoice->status;
@@ -779,6 +835,11 @@ HTML;
         $total = (float) $invoiceService->getTotalWithTax($invoice);
         if ($total <= 0) {
             throw new Payment_Exception('The invoice total must be greater than zero.', null, self::CODE_BAD_TOTAL);
+        }
+
+        if (!$active) {
+            // The companion module is off, so nothing would watch an address. Show none.
+            return $this->renderCard($this->plainView('not_ready', 'not_ready_chain'), null);
         }
 
         $row = $this->issueAddress($invoice);
@@ -812,7 +873,7 @@ HTML;
     {
         return [
             'v' => 1, 'state' => $state, 'delayed' => false, 'now' => $this->now(), 'deadline' => null,
-            'address' => null, 'currency' => null, 'fiat_total' => null, 'rate' => null, 'quote_bsv' => null,
+            'address' => null, 'currency' => null, 'fiat_total' => null, 'rate' => null, 'powered_by' => null, 'quote_bsv' => null,
             'received_bsv' => '0.00000000', 'due_bsv' => null, 'uri' => null, 'qr' => null,
             'confirmations' => $this->minConfirmations, 'msg' => $msg,
             'retry_in' => $state === 'not_ready' ? 60 : 0, 'can_requote' => false,
@@ -945,6 +1006,9 @@ HTML;
             ? strtr($labels['rate_line'], [':rate' => number_format((float) $view['rate'], 2, '.', ''), ':currency' => (string) $view['currency']])
             : '';
         $h .= '<div class="text-muted small mb-2" id="bsv-pay-rate">' . self::e($rateLine) . '</div>';
+        $showAttr = ($view['powered_by'] ?? null) === 'coingecko';
+        $h .= '<div id="bsv-pay-attr"' . ($showAttr ? '' : ' hidden') . ' style="font-size:14px;margin-bottom:.5rem' . ($showAttr ? '' : ';display:none') . '">'
+            . 'Powered by <a href="https://www.coingecko.com" target="_blank" rel="noopener noreferrer">CoinGecko</a></div>';
         $qrSvg = '';
         if ($view['uri'] !== null) {
             $qrSvg = Payment_Adapter_Bitcoinsv_Qr::svg((string) $view['uri']);
@@ -1046,6 +1110,7 @@ HTML;
     if (v.address) { $('bsv-pay-address').value = v.address; }
     $('bsv-pay-fiat').textContent = (v.fiat_total || '') + ' ' + (v.currency || '');
     $('bsv-pay-rate').textContent = v.rate ? String(L.rate_line || '').split(':rate').join(parseFloat(v.rate).toFixed(2)).split(':currency').join(v.currency || '') : '';
+    show($('bsv-pay-attr'), v.powered_by === 'coingecko');
     var wl = $('bsv-pay-wallet');
     if (v.uri) { wl.setAttribute('href', v.uri); }
     show(wl, !!v.uri);
@@ -1242,16 +1307,18 @@ JS;
             return $row;
         }
 
-        $rate = $this->api()->rate($currency);
-        if ($rate === null) {
+        $quoted = $this->api()->rateQuote($currency);
+        if ($quoted === null) {
             return $row;
         }
+        $rate = $quoted['rate'];
 
         $store->updateInvoiceRow((int) $row['id'], [
             'quote_sats' => max(self::MIN_QUOTE_SATS, (int) round($total / $rate * self::SATOSHIS_PER_BSV)),
             'quote_fiat' => number_format(round($total, 2), 2, '.', ''),
             'quote_currency' => $currency,
             'quote_rate' => rtrim(rtrim(number_format($rate, 10, '.', ''), '0'), '.'),
+            'quote_source' => $quoted['source'],
             'quote_at' => $now,
         ]);
 
@@ -1656,7 +1723,8 @@ JS;
             'currency' => (string) $row['quote_currency'],
             'at' => (int) $row['quote_at'],
         ];
-        $rate = $outputs !== [] ? $this->api()->rate($currency) : null;
+        $live = $outputs !== [] ? $this->api()->rateQuote($currency) : null;
+        $rate = $live['rate'] ?? null;
         $eval = Payment_Adapter_Bitcoinsv_Rules::evaluate(
             $quote,
             $total,
@@ -1679,6 +1747,7 @@ JS;
         return [
             'eval' => $eval, 'outputs' => $outputs, 'total' => $total, 'currency' => $currency, 'quote' => $quote,
             'missing_recent' => $missingRecent, 'any_outputs' => $allOutputs !== [],
+            'live_source' => $live['source'] ?? null,
         ];
     }
 
@@ -1877,6 +1946,7 @@ JS;
             'currency' => $ev['currency'],
             'fiat_total' => number_format($ev['total'], 2, '.', ''),
             'rate' => $showAddress && !$hidePrompt && $row['quote_rate'] !== null ? number_format((float) $row['quote_rate'], 8, '.', '') : null,
+            'powered_by' => $showAddress && !$hidePrompt && (($row['quote_source'] ?? null) === 'coingecko' || ($ev['live_source'] ?? null) === 'coingecko') ? 'coingecko' : null,
             'quote_bsv' => $showAddress && !$hidePrompt ? self::bsv($ev['quote']['sats']) : null,
             'received_bsv' => self::bsv((int) $eval['received_sats']),
             'due_bsv' => $showAddress && !$hidePrompt ? self::bsv($due) : null,
@@ -2823,7 +2893,7 @@ class Payment_Adapter_Bitcoinsv_Store
     ];
     private const INVOICE_UPDATE = [
         'state', 'issued_at', 'issued_height', 'baseline_txids', 'nomatch_txids', 'quote_sats', 'quote_fiat',
-        'quote_currency', 'quote_rate', 'quote_at', 'last_check_ok_at', 'next_check_at', 'check_errors',
+        'quote_currency', 'quote_rate', 'quote_source', 'quote_at', 'last_check_ok_at', 'next_check_at', 'check_errors',
         'last_error', 'received_sats', 'confirmed_sats', 'fb_transaction_id', 'credited', 'paid_at', 'watch_until',
     ];
     private const OUTPUT_INSERT = [
@@ -2848,7 +2918,7 @@ class Payment_Adapter_Bitcoinsv_Store
         }
         $cache = $this->di['cache'];
         try {
-            if ($cache->getItem('bsv_gateway.schema.v2')->isHit()) {
+            if ($cache->getItem('bsv_gateway.schema.v3')->isHit()) {
                 $this->schemaReady = true;
 
                 return;
@@ -2877,6 +2947,7 @@ CREATE TABLE IF NOT EXISTS `bsv_gateway_invoice` (
   `quote_fiat` DECIMAL(18,2) NULL,
   `quote_currency` VARCHAR(10) NULL,
   `quote_rate` VARCHAR(40) NULL,
+  `quote_source` VARCHAR(20) NULL,
   `quote_at` INT UNSIGNED NULL,
   `last_check_ok_at` INT UNSIGNED NULL,
   `next_check_at` INT UNSIGNED NOT NULL DEFAULT 0,
@@ -2921,7 +2992,7 @@ CREATE TABLE IF NOT EXISTS `bsv_gateway_output` (
 SQL);
             $this->migrate();
             try {
-                $item = $cache->getItem('bsv_gateway.schema.v2');
+                $item = $cache->getItem('bsv_gateway.schema.v3');
                 $item->set(1)->expiresAfter(86400);
                 $cache->save($item);
             } catch (\Throwable) {
@@ -2947,6 +3018,9 @@ SQL);
         ) > 0;
         if (!$has('bsv_gateway_output', 'missing_since')) {
             $db->executeStatement('ALTER TABLE `bsv_gateway_output` ADD COLUMN `missing_since` INT UNSIGNED NULL AFTER `present`');
+        }
+        if (!$has('bsv_gateway_invoice', 'quote_source')) {
+            $db->executeStatement('ALTER TABLE `bsv_gateway_invoice` ADD COLUMN `quote_source` VARCHAR(20) NULL AFTER `quote_rate`');
         }
         if (!$has('bsv_gateway_invoice', 'watch_until')) {
             $db->executeStatement('ALTER TABLE `bsv_gateway_invoice` ADD COLUMN `watch_until` INT UNSIGNED NULL AFTER `paid_at`');
@@ -3582,6 +3656,13 @@ class Payment_Adapter_Bitcoinsv_Api
 {
     public const PROVIDERS = ['whatsonchain', 'bananablocks', 'bitails'];
 
+    /** Currencies BananaBlocks documents for its exchange rate. */
+    private const BANANABLOCKS_CURRENCIES = ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY', 'CNY'];
+    private const RATE_SOURCES = ['bananablocks', 'whatsonchain', 'coingecko'];
+    /** A BananaBlocks rate older than this many seconds is not used. */
+    private const RATE_MAX_AGE = 600;
+    private const RATE_MAX_AHEAD = 300;
+
     private const TIMEOUT = 4;
     private const MAX_DURATION = 6;
 
@@ -3916,9 +3997,20 @@ class Payment_Adapter_Bitcoinsv_Api
     private function callProvider(Payment_Adapter_Bitcoinsv_Provider $p, array $call): array
     {
         [$method, $path, $json] = $call;
+
+        return $this->callProviderUrl($p, $method, $p->baseUrl() . $path, $json);
+    }
+
+    /**
+     * Same as callProvider() for a full URL on the provider's own host. It shares the call
+     * budget, the pause after a 429 and the key rules of the provider.
+     *
+     * @return array{status: int, data: mixed, headers: array<string, string>}
+     */
+    private function callProviderUrl(Payment_Adapter_Bitcoinsv_Provider $p, string $method, string $url, ?array $json): array
+    {
         $name = $p->name();
         $label = $p->label();
-        $url = $p->baseUrl() . $path;
         $key = $this->keyFor($name);
         $this->spend($name, $key !== '');
         $r = $this->request($method, $url, $json, $key !== '' ? $p->authHeaders($key) : []);
@@ -4138,56 +4230,114 @@ class Payment_Adapter_Bitcoinsv_Api
     }
 
     /**
+     * BananaBlocks rate for the seven currencies it documents. The answer is used only when it
+     * names the currency asked for and is at most 10 minutes old, because the service keeps
+     * serving its last good rate when its own price feed is down.
+     */
+    private function bananablocksRate(string $cur): ?float
+    {
+        $r = $this->callProviderUrl(
+            $this->providerObjects['bananablocks'],
+            'GET',
+            'https://bananablocks.com/api/v1/exchangerate?currency=' . strtolower($cur),
+            null
+        );
+        $data = $r['data'];
+        if ($r['status'] !== 200 || !is_array($data) || ($data['currency'] ?? null) !== $cur) {
+            return null;
+        }
+        $at = $data['updated_at'] ?? null;
+        if (!is_string($at)) {
+            return null;
+        }
+        try {
+            $when = (new \DateTimeImmutable($at))->getTimestamp();
+        } catch (\Throwable) {
+            return null;
+        }
+        if (preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/', $at) !== 1) {
+            return null;
+        }
+        $now = $this->now();
+        if ($when < $now - self::RATE_MAX_AGE || $when > $now + self::RATE_MAX_AHEAD) {
+            return null;
+        }
+
+        return self::validRate($data['rate'] ?? null);
+    }
+
+    private function whatsonchainRate(): ?float
+    {
+        $this->spend('whatsonchain', $this->keyFor('whatsonchain') !== '');
+
+        return self::validRate($this->json('https://api.whatsonchain.com/v1/bsv/main/exchangerate', true)['rate'] ?? null);
+    }
+
+    /**
      * Fiat per 1 BSV, or null when no source answers. Never throws.
      */
     public function rate(string $currency): ?float
+    {
+        return $this->rateQuote($currency)['rate'] ?? null;
+    }
+
+    /**
+     * Fiat per 1 BSV and the service that set it, or null when no source has a price.
+     * USD: BananaBlocks, WhatsOnChain, CoinGecko. The other six BananaBlocks currencies:
+     * BananaBlocks, CoinGecko. Any other code: CoinGecko. Never throws.
+     *
+     * @return ?array{rate: float, source: string}
+     */
+    public function rateQuote(string $currency): ?array
     {
         $cur = strtoupper(trim($currency));
         if (preg_match('/^[A-Z]{3,10}$/', $cur) !== 1) {
             return null;
         }
         $key = 'bsv_gateway.rate.' . $cur;
-        $cached = self::validRate($this->cacheGet($key));
-        if ($cached !== null) {
-            return $cached;
+        $cached = $this->cacheGet($key);
+        if (is_array($cached) && in_array($cached['source'] ?? null, self::RATE_SOURCES, true)
+            && self::validRate($cached['rate'] ?? null) !== null) {
+            return ['rate' => (float) $cached['rate'], 'source' => (string) $cached['source']];
         }
         if ($this->cacheGet('bsv_gateway.rate.fail.' . $cur) !== null) {
             return null;
         }
 
-        $rate = null;
-        $sources = [
-            fn () => $this->coingeckoRate($cur),
-            fn () => self::validRate($this->json(
-                'https://api.coinpaprika.com/v1/tickers/bsv-bitcoin-sv?quotes=' . $cur
-            )['quotes'][$cur]['price'] ?? null),
-        ];
-        if ($cur === 'USD') {
-            $sources[] = function () {
-                $this->spend('whatsonchain', $this->keyFor('whatsonchain') !== '');
-
-                return self::validRate($this->json('https://api.whatsonchain.com/v1/bsv/main/exchangerate', true)['rate'] ?? null);
-            };
+        $sources = [];
+        if (in_array($cur, self::BANANABLOCKS_CURRENCIES, true)) {
+            $sources['bananablocks'] = fn () => $this->bananablocksRate($cur);
         }
-        foreach ($sources as $source) {
+        if ($cur === 'USD') {
+            $sources['whatsonchain'] = fn () => $this->whatsonchainRate();
+        }
+        $sources['coingecko'] = fn () => $this->coingeckoRate($cur);
+
+        $found = null;
+        foreach ($sources as $name => $source) {
             try {
                 $rate = $source();
             } catch (\Throwable) {
                 $rate = null;
             }
             if ($rate !== null) {
+                $found = ['rate' => $rate, 'source' => $name];
                 break;
             }
         }
 
-        if ($rate === null) {
+        if ($found === null) {
             $this->cachePut('bsv_gateway.rate.fail.' . $cur, 1, 15);
+            if ($this->cacheGet('bsv_gateway.rate.nolog.' . $cur) === null) {
+                $this->cachePut('bsv_gateway.rate.nolog.' . $cur, 1, 3600);
+                $this->logError('Bitcoin SV (BSV): no exchange rate source has a BSV price in %s right now. Payment pages in this currency wait until one answers.', $cur);
+            }
 
             return null;
         }
-        $this->cachePut($key, $rate, 120);
+        $this->cachePut($key, $found, 120);
 
-        return $rate;
+        return $found;
     }
 }
 

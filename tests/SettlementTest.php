@@ -357,6 +357,19 @@ assertEquals('partial', $r['state'], 'A late payment after the price fell: parti
 $seff = (int) floor((Q_SATS / 1e8) * 13.0 * Q_SATS / 10 + 1e-6);
 $due = (int) ceil(10 * (Q_SATS - $seff) / Q_SATS / 13.0 * 1e8 - 1e-6);
 assertEquals(number_format($due / 1e8, 8, '.', ''), $r['due_bsv'], 'The rest is worked out at the live rate');
+assertEquals(null, $r['powered_by'], 'The live rate came from BananaBlocks: no attribution');
+
+// A late payment valued at a live CoinGecko rate while the quote came from BananaBlocks
+$rig = new Rig();
+$a = openInvoice($rig, 29);
+assertEquals('bananablocks', $rig->row(29)['quote_source'], 'The quote came from BananaBlocks');
+pollLater($rig, 29, 1300);
+$rig->setRate(13.0);
+$rig->bbRate = false;
+$rig->pay($a, Q_SATS, true);
+$r = pollLater($rig, 29);
+assertTrue($r['state'] === 'partial' && $r['powered_by'] === 'coingecko', 'A live CoinGecko rate shows the attribution on the view');
+assertEquals('bananablocks', $rig->row(29)['quote_source'], 'The stored quote source does not change');
 
 $rig = new Rig();
 $a = openInvoice($rig, 26);

@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.1 (2026-12-03)
+
+- Exchange rates now come from BananaBlocks first for USD, EUR, GBP, CAD, AUD, JPY and CNY. WhatsOnChain is the second source for USD, and CoinGecko is the last source for every currency. The extra fallback rate source is no longer used.
+- When CoinGecko set the price, the payment page shows "Powered by CoinGecko" under the exchange rate, as CoinGecko's API terms require.
+- Each price now records the service that set it.
+- When no source has a price in the invoice currency, the payment page waits without showing an address, and FOSSBilling's log says so once an hour.
+- The companion module is activated automatically only the first time. If you deactivate it, it stays off, and payment pages show a waiting message until you activate it again.
+- The README names the install from Extensions first.
+
 ## 1.0.0 (2026-12-01)
 
 - One address per invoice, derived from your account xpub (m/0/N). No private key is needed and no funds are held.
