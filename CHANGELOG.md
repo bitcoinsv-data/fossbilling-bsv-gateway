@@ -3,6 +3,7 @@
 ## Unreleased
 
 - The README says to deactivate the companion module under Extensions before uninstalling it.
+- Bitcoinsv.php carries the MIT License notice of the QR Code generator library by Project Nayuki, which its QR code drawing follows.
 
 ## 1.0.2 (2026-12-04)
 

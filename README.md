@@ -106,3 +106,5 @@ Open an issue on the GitHub page of this repository.
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
+
+The QR code drawing in Bitcoinsv.php follows the QR Code generator library by Project Nayuki, MIT License. Its notice is in that file.
