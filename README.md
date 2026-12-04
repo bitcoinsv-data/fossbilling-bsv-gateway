@@ -105,4 +105,4 @@ Open an issue on the GitHub page of this repository.
 
 ## License
 
-Apache License 2.0. Maintained by BSV Data (https://bitcoinsv.it).
+Apache License 2.0. See [LICENSE](LICENSE).
