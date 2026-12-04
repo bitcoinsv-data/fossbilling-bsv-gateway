@@ -37,7 +37,7 @@ assertTrue(strlen($manifest['description']) > 0 && strlen($manifest['description
 assertEquals('>=0.8.9 <0.9.0', $manifest['requires']['fossbilling'], 'Manifest requires FOSSBilling 0.8.9 to 0.8.x');
 assertEquals('Apache-2.0', $manifest['license'], 'Manifest license');
 assertEquals('>=8.3', $manifest['requires']['php'], 'Manifest requires PHP 8.3');
-assertEquals('https://bitcoinsv.it', $manifest['homepage_url'], 'Manifest homepage_url');
+assertTrue(!isset($manifest['homepage_url']), 'Manifest has no homepage_url');
 $moduleManifest = json_decode((string) $zip->getFromName('module/manifest.json'), true);
 assertTrue($moduleManifest['id'] === 'bitcoinsv' && $moduleManifest['type'] === 'mod' && $moduleManifest['version'] === $manifest['version'], 'Module manifest: id, type mod, same version as the gateway');
 

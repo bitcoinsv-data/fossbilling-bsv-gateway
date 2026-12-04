@@ -59,9 +59,6 @@ if (!isset($manifest['requires']['fossbilling']) || !is_string($manifest['requir
 if (!isset($manifest['requires']['php']) || !is_string($manifest['requires']['php'])) {
     fail('manifest.json needs requires.php.');
 }
-if (!isset($manifest['homepage_url']) || preg_match('#^https://#', (string) $manifest['homepage_url']) !== 1) {
-    fail('manifest.json needs homepage_url.');
-}
 $moduleManifest = json_decode((string) file_get_contents($root . '/module/manifest.json'), true);
 if (!is_array($moduleManifest) || ($moduleManifest['id'] ?? null) !== 'bitcoinsv' || ($moduleManifest['type'] ?? null) !== 'mod') {
     fail('module/manifest.json needs type mod and id bitcoinsv.');

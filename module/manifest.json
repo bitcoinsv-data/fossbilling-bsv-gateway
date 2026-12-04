@@ -4,9 +4,7 @@
   "name": "Bitcoin SV (BSV)",
   "description": "Checks pending Bitcoin SV (BSV) payments on FOSSBilling's cron job and answers the status requests of the payment page.",
   "author": "BSV Data",
-  "author_url": "https://bitcoinsv.it",
-  "homepage_url": "https://bitcoinsv.it",
   "license": "Apache-2.0",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "minimum_fossbilling_version": "0.8.9"
 }

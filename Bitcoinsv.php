@@ -13,9 +13,9 @@ declare(strict_types=1);
  * All classes live in this one file: every .php file in the adapter folder is
  * listed by FOSSBilling as a payment gateway.
  *
- * @author    BSV Data (https://bitcoinsv.it)
+ * @author    BSV Data
  * @link      https://github.com/bitcoinsv-data/fossbilling-bsv-gateway
- * @copyright 2026 BSV Data (bitcoinsv.it)
+ * @copyright 2026 BSV Data
  * @license   https://www.apache.org/licenses/LICENSE-2.0 Apache-2.0
  * SPDX-License-Identifier: Apache-2.0
  */

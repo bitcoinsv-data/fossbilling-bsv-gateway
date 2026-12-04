@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2 (2026-12-04)
+
+- The manifests, the file header, the licence notice and the README name BSV Data without a web address.
+
 ## 1.0.1 (2026-12-03)
 
 - Exchange rates now come from BananaBlocks first for USD, EUR, GBP, CAD, AUD, JPY and CNY. WhatsOnChain is the second source for USD, and CoinGecko is the last source for every currency. The extra fallback rate source is no longer used.

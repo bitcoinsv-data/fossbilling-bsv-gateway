@@ -13,8 +13,7 @@
     "homepage": "https://github.com/bitcoinsv-data/fossbilling-bsv-gateway",
     "authors": [
         {
-            "name": "BSV Data",
-            "homepage": "https://bitcoinsv.it"
+            "name": "BSV Data"
         }
     ],
     "require": {
