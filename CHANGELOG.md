@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The README says to deactivate the companion module under Extensions before uninstalling it.
+
 ## 1.0.2 (2026-12-04)
 
 - The manifests, the file header, the licence notice and the README name BSV Data without a web address.

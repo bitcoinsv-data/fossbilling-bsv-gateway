@@ -56,7 +56,7 @@ Replace the files in `library/Payment/Adapter/Bitcoinsv/` with the files of the 
 2. Delete the gateway on the Payment Gateways page.
 3. Delete the folder `library/Payment/Adapter/Bitcoinsv/`.
 
-Removing the gateway does not remove the companion module. Uninstall it under Extensions if you want it gone. Do not delete the gateway folder while the gateway still exists. Otherwise FOSSBilling cannot show payment methods in the admin area or on invoices. The tables `bsv_gateway_invoice` and `bsv_gateway_output` are kept, because they hold payment records. Drop them by hand if you do not need the records.
+Removing the gateway does not remove the companion module. To remove it too, deactivate it under Extensions, then uninstall it. Do not delete the gateway folder while the gateway still exists. Otherwise FOSSBilling cannot show payment methods in the admin area or on invoices. The tables `bsv_gateway_invoice` and `bsv_gateway_output` are kept, because they hold payment records. Drop them by hand if you do not need the records.
 
 ## Optional testing
 
