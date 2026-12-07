@@ -34,10 +34,12 @@ The gateway copies its small companion module to `modules/Bitcoinsv` when you op
 | --- | --- |
 | Account extended public key (xpub) | From your store-only wallet. In Test Mode, a tpub. |
 | Start index | First address index to use. Default 0. If the wallet already gave out addresses, enter a number above the highest one. |
-| Required confirmations | 1 (default) or 0. With 0, an unconfirmed payment can be reversed by a double spend. |
+| Required confirmations | 1 (default, recommended) or 0. Choosing to accept an unconfirmed invoice can lead to double-spending and is strongly discouraged. Test setup shows this warning while the value is 0. With 0, a transaction that signals a lock time still waits for 1 confirmation. |
 | Payment tolerance (%) | 0 to 5. Default 1. A payment short by up to this share counts as full payment. |
 | Chain data provider | The service asked first: WhatsOnChain (default) or BananaBlocks. Test Mode always uses WhatsOnChain. |
 | Ask the other providers when the first one fails | Yes (default) or No. This is the fallback. With No, only the chosen provider receives your invoice addresses. |
+| Primary rate source | The service that sets the BSV price in the invoice currency: CoinGecko (default, any currency), BananaBlocks (USD, EUR, GBP, CAD, AUD, JPY, CNY) or WhatsOnChain (USD only). |
+| Fallback rate source | None (default), or one of the same three. It is used only when the primary source gives no price. |
 | WhatsOnChain API key | Optional. Sent only to WhatsOnChain. A key that starts with `testnet_` is used only in Test Mode. |
 | BananaBlocks API key | Optional. Sent only to BananaBlocks. |
 | Bitails API key | Optional. Sent only to Bitails. |
@@ -45,6 +47,8 @@ The gateway copies its small companion module to `modules/Bitcoinsv` when you op
 FOSSBilling keeps a saved key when its field is left blank. To remove a key, enter `none`.
 
 With the fallback on, the providers are asked in this order: the one you chose, the other of WhatsOnChain and BananaBlocks, then Bitails. Bitails reports only confirmed payments. When only Bitails answers, a confirmed payment can still settle the invoice, and the payment page says that checking is delayed.
+
+The rate sources follow the Rates page of BTCPay Server: a primary source, and a fallback that is used only when the primary source gives no price. A source that does not have the currency of the invoice is skipped. When no source gives a price, the payment page waits and shows no address. Installs that saved no rate settings use CoinGecko and no fallback.
 
 ## Update
 
@@ -65,7 +69,10 @@ Test Mode gives invoices testnet addresses and needs a tpub. Use it on a copy of
 ## How payments are recorded
 
 - Paid in time: the BSV amount is fixed when the payment page first shows the address, and is valid for 15 minutes. A payment seen in time, with the confirmations you set, marks the invoice paid and credits the invoice total.
-- Overpaid: the invoice is paid and the client is credited the invoice total only. The transaction note lists what was received.
+- Overpaid: the invoice is paid and the client is credited the invoice total only. The transaction note lists what was received. The row is flagged Paid over, as in BTCPay Server, and the note and the staff alert say how many satoshis (and what value) came in above the amount due, so that you can refund the extra from your wallet.
+- Lock time: with 0 confirmations, a payment whose transaction has a lock time and an input sequence below 0xFFFFFFFF is not counted until it has 1 confirmation. This follows BTCPay Server, which waits for 1 confirmation when a payment signals RBF. A provider answer that does not carry the lock time and the input sequences counts as signalling a lock time.
+- Six confirmations: after an invoice is marked paid, the gateway keeps reading the payment transactions on each check until every payment has 6 confirmations, as BitPay does, and records when that happened.
+- Invalid payment: if a payment that settled an invoice is no longer on the chain, the gateway asks every provider for the transaction by its id, the one that stopped listing it included. The payment is flagged invalid, as BTCPay Server does, only when no provider has it and at least one other provider answered that it does not. If the others cannot answer, nothing happens and the check is repeated. This applies until the payment has 6 confirmations. Payments that did not settle an invoice stop counting after a short time without this lookup. The transaction and the invoice get the note "Payment invalid: transaction <txid> is no longer on the chain. Verify it before delivering, or ask the customer to pay again.", the staff get an email and an admin notification, and an error line is written to FOSSBilling's log. The invoice stays paid and nothing is credited back: you decide what to do. If the transaction is found again, the flag is cleared and the log says so. The staff email uses the template `mod_bitcoinsv_payment_alert` of the companion module, which you can edit under Email templates.
 - Part paid: every payment to the address is added up. The page shows how much was received and how much is still due. A total within your tolerance counts as full payment.
 - Paid late, up to one day after the price expired: the payment is valued at the current exchange rate.
 - Paid late, after more than a day: the money is recorded, the transaction is marked Error, and you check it by hand.
@@ -80,12 +87,12 @@ Test Mode gives invoices testnet addresses and needs a tpub. Use it on a copy of
 
 All calls come from your server. The customer's browser calls none of these services, and no personal data of the customer is sent. The QR code is made on your server.
 
-- WhatsOnChain (api.whatsonchain.com): the gateway reads payments, transactions and the block height from it. It receives your server's IP address, the invoice addresses and transaction ids, and the WhatsOnChain API key if you set one. It is also the second source for the USD exchange rate.
-- BananaBlocks (bananablocks.com): the same chain data as WhatsOnChain, when you choose it first or when the fallback is on. It receives the same data, and its own API key if you set one. It is also the first source for exchange rates in USD, EUR, GBP, CAD, AUD, JPY and CNY, whatever provider you choose. For exchange rates it receives your server's IP address, the currency code of the invoice and its API key if you set one.
+- WhatsOnChain (api.whatsonchain.com): the gateway reads payments, transactions and the block height from it. It receives your server's IP address, the invoice addresses and transaction ids, and the WhatsOnChain API key if you set one. It is also a rate source for USD when you choose it.
+- BananaBlocks (bananablocks.com): the same chain data as WhatsOnChain, when you choose it first or when the fallback is on. It receives the same data, and its own API key if you set one. It is also a rate source for USD, EUR, GBP, CAD, AUD, JPY and CNY when you choose it. For exchange rates it receives your server's IP address, the currency code of the invoice and its API key if you set one.
 - Bitails (api.bitails.io): the gateway reads confirmed payments and transactions from it when the fallback is on. It receives the same data, and its own API key if you set one.
-- CoinGecko (api.coingecko.com): the last source for exchange rates, and the only one for other currencies. It receives your server's IP address and the currency code of the invoice. When CoinGecko set the price, the payment page shows "Powered by CoinGecko" under the exchange rate, with a link to coingecko.com, as CoinGecko's API terms require.
+- CoinGecko (api.coingecko.com): the default source for exchange rates, and the only one for currencies other than the seven above. It receives your server's IP address and the currency code of the invoice. When CoinGecko set the price, the payment page shows "Powered by CoinGecko" under the exchange rate, with a link to coingecko.com, as CoinGecko's API terms require.
 
-With the fallback off, only the provider you chose receives invoice addresses.
+With the fallback off, only the provider you chose receives invoice addresses. When a settled payment disappears from the answers of that provider, the providers are asked for that one transaction id, never for an invoice address.
 
 If no source has a price in the currency of an invoice, the payment page shows a waiting message and no address, and FOSSBilling's log says so once an hour. The customer can still pay with another payment method.
 

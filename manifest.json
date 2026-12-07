@@ -3,7 +3,7 @@
     "type": "payment-gateway",
     "id": "bitcoinsv",
     "name": "Bitcoin SV (BSV)",
-    "version": "1.0.3",
+    "version": "1.0.4",
     "description": "Accept Bitcoin SV (BSV) payments for FOSSBilling invoices. Each invoice gets its own address from your wallet's account xpub. Payments are checked on chain through public data services, on FOSSBilling's own cron job.",
     "author": {
         "name": "BSV Data"

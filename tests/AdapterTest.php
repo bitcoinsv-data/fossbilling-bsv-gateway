@@ -11,7 +11,7 @@ $A = 'Payment_Adapter_Bitcoinsv';
 // getConfig
 $cfg = $A::getConfig();
 assertTrue($cfg['supports_one_time_payments'] && !$cfg['supports_subscriptions'] && $cfg['can_load_in_iframe'], 'Config flags');
-assertEquals(['xpub', 'start_index', 'min_confirmations', 'underpayment_tolerance_pct', 'chain_provider', 'chain_fallback', 'woc_api_key', 'bananablocks_api_key', 'bitails_api_key'], array_keys($cfg['form']), 'Config form fields (no quote secret)');
+assertEquals(['xpub', 'start_index', 'min_confirmations', 'underpayment_tolerance_pct', 'chain_provider', 'chain_fallback', 'rate_source', 'rate_fallback', 'woc_api_key', 'bananablocks_api_key', 'bitails_api_key'], array_keys($cfg['form']), 'Config form fields (no quote secret)');
 assertEquals('Bitcoinsv/bitcoinsv.png', $cfg['logo']['logo'], 'Logo path matches the folder and file');
 assertTrue($cfg['form']['xpub'][1]['secret'] === true && $cfg['form']['woc_api_key'][1]['secret'] === true && $cfg['form']['bananablocks_api_key'][1]['secret'] === true && $cfg['form']['bitails_api_key'][1]['secret'] === true, 'xpub and API keys are secret fields');
 assertTrue(!isset($cfg['form']['start_index'][1]['secret']) && !isset($cfg['form']['underpayment_tolerance_pct'][1]['secret']), 'Other fields are not secret');
@@ -337,5 +337,5 @@ assertEquals('coingecko', $rig->row(72)['quote_source'], 'A currency BananaBlock
 assertTrue(str_contains($html, Rig::ADDR0) && !str_contains($attrOf($html), 'hidden'), 'CHF with a CoinGecko price: address and attribution shown');
 
 // The schema key moved to v3 so that a shop that updates adds quote_source
-assertTrue(str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), 'bsv_gateway.schema.v3') && !str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), 'bsv_gateway.schema.v2'), 'The schema cache key is v3');
+assertTrue(str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), 'bsv_gateway.schema.v4') && !str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), 'bsv_gateway.schema.v3'), 'The schema cache key is v4');
 assertTrue(str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), 'ADD COLUMN `quote_source` VARCHAR(20) NULL AFTER `quote_rate`'), 'The migration adds quote_source');

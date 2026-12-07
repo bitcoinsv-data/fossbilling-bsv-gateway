@@ -6,7 +6,7 @@ declare(strict_types=1);
  * API client: URL mapping, headers, error classes, budget, rates.
  */
 
-function apiRig(string $key = '', string $base = '', string $network = 'main'): array
+function apiRig(string $key = '', string $base = '', string $network = 'main', string $rateFallback = 'coingecko'): array
 {
     $t = new stdClass();
     $t->now = 1_800_000_000;
@@ -16,7 +16,8 @@ function apiRig(string $key = '', string $base = '', string $network = 'main'): 
     $http = new FakeHttp();
     $di['cache'] = $cache;
     $di['http_client'] = $http;
-    $api = new Payment_Adapter_Bitcoinsv_Api($di, $network, $key, $base);
+    // The rate tests below were written for BananaBlocks first and CoinGecko behind it.
+    $api = new Payment_Adapter_Bitcoinsv_Api($di, $network, $key, $base, ['rate_source' => 'bananablocks', 'rate_fallback' => $rateFallback]);
     $api->useClock(fn (): int => $t->now);
     setPrivate($api, 'sleeper', function () use ($t): void {
         $t->now++;
@@ -235,7 +236,7 @@ $t = (object) ['now' => 1_800_000_000];
 $cache->clock = fn (): int => $t->now;
 $di['cache'] = $cache;
 $di['http_client'] = $http;
-$api = new Payment_Adapter_Bitcoinsv_Api($di, 'main', 'woc-secret', '', ['keys' => ['bananablocks' => 'bb-secret']]);
+$api = new Payment_Adapter_Bitcoinsv_Api($di, 'main', 'woc-secret', '', ['keys' => ['bananablocks' => 'bb-secret'], 'rate_source' => 'bananablocks', 'rate_fallback' => 'whatsonchain']);
 $api->useClock(fn (): int => $t->now);
 $http->route('GET', 'bananablocks.com/api/v1/exchangerate', fn () => [503, '']);
 $http->route('GET', 'api.whatsonchain.com/v1/bsv/main/exchangerate', fn () => [503, '']);
@@ -244,7 +245,12 @@ $api->rate('USD');
 assertEquals('Bearer bb-secret', $http->log[0]['options']['headers']['Authorization'] ?? null, 'The BananaBlocks key goes to BananaBlocks as Bearer');
 assertTrue(!str_contains(json_encode($http->log[0]['options']['headers']), 'woc-secret'), 'The WhatsOnChain key never goes to BananaBlocks');
 assertEquals('woc-secret', $http->log[1]['options']['headers']['Authorization'] ?? null, 'WhatsOnChain gets its own key for the rate');
-assertTrue(!isset($http->log[2]['options']['headers']['Authorization']) && str_contains($http->log[2]['url'], 'coingecko'), 'CoinGecko gets no key');
+[$api, $http] = apiRig('woc-secret');
+setPrivate($api, 'rateSource', 'coingecko');
+setPrivate($api, 'keys', ['whatsonchain' => 'woc-secret', 'bananablocks' => 'bb-secret']);
+$http->route('GET', 'coingecko.com', fn () => [200, '{"bitcoin-cash-sv":{"usd":14.5}}']);
+$api->rate('USD');
+assertTrue(!isset($http->log[0]['options']['headers']['Authorization']) && str_contains($http->log[0]['url'], 'coingecko'), 'CoinGecko gets no key');
 
 // BananaBlocks answers that are rejected
 $badAnswers = [
@@ -265,7 +271,7 @@ foreach ($badAnswers as $label => $answer) {
         assertEquals('bananablocks', $api->rateQuote('USD')['source'] ?? null, 'A BananaBlocks rate exactly 600 seconds old is accepted');
         continue;
     }
-    [$api, $http, , $t] = apiRig();
+    [$api, $http, , $t] = apiRig('', '', 'main', 'whatsonchain');
     $http->route('GET', 'bananablocks.com/api/v1/exchangerate', fn () => $answer($t));
     $http->route('GET', 'api.whatsonchain.com/v1/bsv/main/exchangerate', fn () => [200, '{"rate":12.75}']);
     assertEquals(['rate' => 12.75, 'source' => 'whatsonchain'], $api->rateQuote('USD'), "BananaBlocks answer rejected ({$label}): next source");
@@ -276,8 +282,8 @@ foreach ([0, -1, 'abc', '14', 1e12, null, [1]] as $bad) {
     assertEquals(null, $api->rateQuote('USD'), 'Bad BananaBlocks rate value is rejected: ' . json_encode($bad));
 }
 
-// BananaBlocks 503: USD goes to WhatsOnChain, EUR goes to CoinGecko
-[$api, $http] = apiRig();
+// BananaBlocks 503: the fallback answers. USD can use WhatsOnChain, EUR cannot.
+[$api, $http] = apiRig('', '', 'main', 'whatsonchain');
 $http->route('GET', 'bananablocks.com/api/v1/exchangerate', fn () => [503, '']);
 $http->route('GET', 'api.whatsonchain.com/v1/bsv/main/exchangerate', fn () => [200, '{"rate":12.75,"currency":"USD"}']);
 $http->route('GET', 'coingecko.com', fn () => [200, '{"bitcoin-cash-sv":{"usd":99}}']);
@@ -291,12 +297,13 @@ assertEquals(['rate' => 11.5, 'source' => 'coingecko'], $api->rateQuote('EUR'), 
 assertEquals(0, $http->count('api.whatsonchain.com'), 'EUR makes no WhatsOnChain rate call');
 assertTrue(str_contains(end($http->log)['url'], 'precision=full'), 'CoinGecko is asked for full precision');
 
-// BananaBlocks and WhatsOnChain fail: USD from CoinGecko
+// BananaBlocks fails: USD from the CoinGecko fallback
 [$api, $http] = apiRig();
 $http->route('GET', 'bananablocks.com/api/v1/exchangerate', fn () => [500, '']);
 $http->route('GET', 'api.whatsonchain.com/v1/bsv/main/exchangerate', fn () => [500, '']);
 $http->route('GET', 'coingecko.com', fn () => [200, '{"bitcoin-cash-sv":{"usd":13.5}}']);
-assertEquals(['rate' => 13.5, 'source' => 'coingecko'], $api->rateQuote('USD'), 'BananaBlocks and WhatsOnChain fail: USD from CoinGecko');
+assertEquals(['rate' => 13.5, 'source' => 'coingecko'], $api->rateQuote('USD'), 'BananaBlocks fails: USD from CoinGecko');
+assertEquals(0, $http->count('api.whatsonchain.com'), 'A WhatsOnChain that is not chosen is not asked');
 
 // CHF: CoinGecko only
 [$api, $http, $cache, $t] = apiRig();
@@ -327,7 +334,7 @@ $api->rateQuote('CHF');
 assertEquals(2, count($logger->lines), 'The log line comes again after an hour');
 
 // BananaBlocks 429: pause set, next source answers, the call counts in the budget
-[$api, $http, $cache, $t] = apiRig();
+[$api, $http, $cache, $t] = apiRig('', '', 'main', 'whatsonchain');
 $http->route('GET', 'bananablocks.com/api/v1/exchangerate', fn () => [429, '', ['Retry-After' => 90]]);
 $http->route('GET', 'api.whatsonchain.com/v1/bsv/main/exchangerate', fn () => [200, '{"rate":12.75}']);
 assertEquals('whatsonchain', $api->rateQuote('USD')['source'] ?? null, 'BananaBlocks 429: the next source answers');

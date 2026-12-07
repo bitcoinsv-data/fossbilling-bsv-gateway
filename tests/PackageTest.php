@@ -27,7 +27,8 @@ for ($i = 0; $i < $zip->numFiles; $i++) {
 assertEquals([
     'manifest.json', 'Bitcoinsv.php', 'bitcoinsv.png', 'icon.png', 'LICENSE', 'README.md', 'CHANGELOG.md',
     'module/manifest.json', 'module/Service.php', 'module/Api/Guest.php', 'module/Api/Admin.php',
-], $names, 'ZIP has exactly the root files and the four module files, in order, exact case');
+    'module/templates/email/mod_bitcoinsv_payment_alert.html.twig',
+], $names, 'ZIP has exactly the root files, the four module files and the staff email template, in order, exact case');
 
 $manifest = json_decode((string) $zip->getFromName('manifest.json'), true);
 assertEquals('payment-gateway', $manifest['type'], 'Manifest type');
@@ -76,7 +77,10 @@ foreach (['manifest.json', 'bitcoinsv.png', 'icon.png', 'LICENSE', 'README.md', 
     copy($root . '/' . $f, $copy . '/' . $f);
 }
 mkdir($copy . '/module/Api', 0775, true);
-foreach (['manifest.json', 'Service.php', 'Api/Guest.php', 'Api/Admin.php'] as $f) {
+foreach (['manifest.json', 'Service.php', 'Api/Guest.php', 'Api/Admin.php', 'templates/email/mod_bitcoinsv_payment_alert.html.twig'] as $f) {
+    if (!is_dir(dirname($copy . '/module/' . $f))) {
+        mkdir(dirname($copy . '/module/' . $f), 0775, true);
+    }
     copy($root . '/module/' . $f, $copy . '/module/' . $f);
 }
 copy($root . '/bin/build-zip.php', $copy . '/bin/build-zip.php');
@@ -91,7 +95,10 @@ foreach (['manifest.json', 'Bitcoinsv.php', 'bitcoinsv.png', 'icon.png', 'LICENS
     copy($root . '/' . $f, $crlf . '/' . $f);
 }
 mkdir($crlf . '/module/Api', 0775, true);
-foreach (['manifest.json', 'Service.php', 'Api/Guest.php', 'Api/Admin.php'] as $f) {
+foreach (['manifest.json', 'Service.php', 'Api/Guest.php', 'Api/Admin.php', 'templates/email/mod_bitcoinsv_payment_alert.html.twig'] as $f) {
+    if (!is_dir(dirname($crlf . '/module/' . $f))) {
+        mkdir(dirname($crlf . '/module/' . $f), 0775, true);
+    }
     copy($root . '/module/' . $f, $crlf . '/module/' . $f);
 }
 copy($root . '/bin/build-zip.php', $crlf . '/bin/build-zip.php');

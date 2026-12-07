@@ -252,6 +252,8 @@ class FakeChain
     public array $fail = [];
     public int $seq = 0;
     public int $now = 0;
+    /** @var array<string, array{locktime: ?int, sequence: ?int}> txid => lock time and input sequence the answer carries (null: not sent) */
+    public array $lock = [];
 
     public function failNext(string $endpoint, string $mode, int $count = 1, int $retryAfter = 0): void
     {
@@ -354,11 +356,23 @@ class FakeChain
                         'scriptPubKey' => ['hex' => '76a914' . Payment_Adapter_Bitcoinsv::addressToPubKeyHashHex($addr) . '88ac'],
                     ];
                 }
+                // Like WhatsOnChain: the lock time and the input sequences are sent. Final by default.
+                $lock = $this->lock[$txid] ?? ['locktime' => 0, 'sequence' => 0xFFFFFFFF];
                 $item = [
                     'txid' => $txid,
-                    'vin' => array_map(static fn (array $v): array => ['txid' => $v[0], 'vout' => $v[1]], $tx['vin']),
+                    'vin' => array_map(static function (array $v) use ($lock): array {
+                        $in = ['txid' => $v[0], 'vout' => $v[1]];
+                        if ($lock['sequence'] !== null) {
+                            $in['sequence'] = $lock['sequence'];
+                        }
+
+                        return $in;
+                    }, $tx['vin']),
                     'vout' => $vout,
                 ];
+                if ($lock['locktime'] !== null) {
+                    $item['locktime'] = $lock['locktime'];
+                }
                 if ($tx['height'] !== null) {
                     $item += ['confirmations' => max(1, $this->tip - $tx['height'] + 1), 'blockheight' => $tx['height'], 'blocktime' => $tx['time'], 'time' => $tx['time']];
                 }
@@ -500,6 +514,7 @@ class FakeStore extends Payment_Adapter_Bitcoinsv_Store
             'quote_fiat' => null, 'quote_currency' => null, 'quote_rate' => null, 'quote_at' => null, 'last_check_ok_at' => null,
             'next_check_at' => 0, 'check_errors' => 0, 'last_error' => null, 'received_sats' => 0, 'confirmed_sats' => 0,
             'fb_transaction_id' => null, 'credited' => 0, 'paid_at' => null, 'watch_until' => null,
+            'invalid_at' => null, 'invalid_txid' => null, 'paid_over' => 0, 'paid_over_fiat' => null,
         ];
         $this->invoices[$id] = ['id' => $id] + $f + $defaults;
 
@@ -527,7 +542,7 @@ class FakeStore extends Payment_Adapter_Bitcoinsv_Store
             }
         }
         $id = $this->nextOutputId++;
-        $this->outputs[$id] = ['id' => $id] + $f + ['missing_since' => null];
+        $this->outputs[$id] = ['id' => $id] + $f + ['missing_since' => null, 'lock_signal' => 1, 'conf6_at' => null];
 
         return true;
     }
@@ -734,6 +749,68 @@ class FakeInvoiceService
 
         return true;
     }
+
+    /** @var list<array{0: int, 1: string}> */
+    public array $notes = [];
+
+    public function addNote(object $invoice, string $note): bool
+    {
+        $this->notes[] = [(int) $invoice->id, $note];
+
+        return true;
+    }
+}
+
+/** FOSSBilling's Email service: records what would be sent. */
+class FakeEmailService
+{
+    public array $sent = [];
+    public bool $returns = true;
+    public bool $throws = false;
+
+    public function sendTemplate(array $data): bool
+    {
+        if ($this->throws) {
+            throw new RuntimeException('mail down');
+        }
+        $this->sent[] = $data;
+
+        return $this->returns;
+    }
+}
+
+/** FOSSBilling's Notification service (the admin notification list). */
+class FakeNotificationService
+{
+    public array $messages = [];
+
+    public function create(string $message): int
+    {
+        $this->messages[] = $message;
+
+        return count($this->messages);
+    }
+}
+
+/** The part of the Doctrine connection the gateway uses outside its own store: the list of active staff. */
+class FakeStaffDbal
+{
+    public array $adminIds = [1, 2];
+
+    public function fetchAssociative(string $sql, array $p = []): array|false
+    {
+        return ['status' => 'installed', 'version' => '1.0.4'];
+    }
+
+    public function fetchOne(string $sql, array $p = []): mixed
+    {
+        return 1;
+    }
+
+    public function fetchFirstColumn(string $sql, array $params = []): array
+    {
+        return $this->adminIds;
+    }
 }
 
 class FakeClientService
@@ -792,6 +869,9 @@ class Rig
     public FakeTransactionService $txService;
     public FakeSystem $system;
     public FakeHook $hook;
+    public FakeEmailService $email;
+    public FakeNotificationService $notification;
+    public FakeStaffDbal $dbal;
     public Payment_Adapter_Bitcoinsv $adapter;
     public int $now = 1_800_000_000;
     public array $rates = ['USD' => 14.0];
@@ -821,9 +901,13 @@ class Rig
         $this->txService = new FakeTransactionService($this->db);
         $this->system = new FakeSystem();
         $this->hook = new FakeHook();
+        $this->email = new FakeEmailService();
+        $this->notification = new FakeNotificationService();
+        $this->dbal = new FakeStaffDbal();
         $this->installRates();
 
         $this->di['db'] = $this->db;
+        $this->di['dbal'] = $this->dbal;
         $this->di['cache'] = $this->cache;
         $this->di['http_client'] = $this->http;
         $this->di['logger'] = $this->logger;
@@ -833,6 +917,8 @@ class Rig
             'client/' => $this->clientService,
             'system/' => $this->system,
             'hook/' => $this->hook,
+            'email/' => $this->email,
+            'notification/' => $this->notification,
             default => throw new RuntimeException('no service ' . $mod),
         };
 
@@ -842,7 +928,7 @@ class Rig
         $this->db->put('Extension', (object) ['id' => 1, 'type' => 'mod', 'name' => 'bitcoinsv', 'status' => 'installed', 'version' => (string) $bundled['version']]);
         $this->system->params[Payment_Adapter_Bitcoinsv::MODULE_AUTO_PARAM] = '2026-12-01 10:00:00';
         $config += [
-            'xpub' => self::XPUB, 'gateway_id' => $gatewayId, 'woc_api_key' => 'test-key', 'chain_fallback' => '0', 'notify_url' => 'http://billing.test/ipn.php?gateway_id=' . $gatewayId,
+            'xpub' => self::XPUB, 'gateway_id' => $gatewayId, 'woc_api_key' => 'test-key', 'chain_fallback' => '0', 'rate_source' => 'bananablocks', 'rate_fallback' => 'coingecko', 'notify_url' => 'http://billing.test/ipn.php?gateway_id=' . $gatewayId,
             'thankyou_url' => 'http://billing.test/thanks', 'return_url' => 'http://billing.test/return',
         ];
         $this->adapter = new Payment_Adapter_Bitcoinsv($config);
