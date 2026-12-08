@@ -36,8 +36,9 @@ class Admin extends \FOSSBilling\Api\AbstractApi
             return ['error' => ['Save the gateway first, then press Test setup.'], 'checks' => []];
         }
         $config = json_decode((string) $gateway->config, true);
-        if (!is_array($config) || trim((string) ($config['xpub'] ?? '')) === '') {
-            return ['error' => ['The xpub is not set. Paste it, click Update Gateway, then press Test setup.'], 'checks' => []];
+        $field = !empty($gateway->test_mode) ? 'tpub' : 'xpub';
+        if (!is_array($config) || trim((string) ($config[$field] ?? '')) === '') {
+            return ['error' => ['The ' . $field . ' is not set. Paste it, click Update Gateway, then press Test setup.'], 'checks' => []];
         }
 
         try {
@@ -50,18 +51,31 @@ class Admin extends \FOSSBilling\Api\AbstractApi
     }
 
     /**
-     * @return array{error: list<string>, checks: list<array{name: string, ok: ?bool, message: string}>}
+     * @return array{error: list<string>, checks: list<array<string, mixed>>}
      */
     private function normalize(array $result): array
     {
         $checks = [];
         foreach ((array) ($result['checks'] ?? []) as $c) {
             if (is_array($c)) {
-                $checks[] = [
+                $check = [
                     'name' => (string) ($c['name'] ?? ''),
                     'ok' => array_key_exists('ok', $c) && $c['ok'] !== null ? (bool) $c['ok'] : null,
                     'message' => (string) ($c['message'] ?? ''),
                 ];
+                if (!empty($c['warn'])) {
+                    $check['warn'] = true;
+                }
+                if (is_array($c['marks'] ?? null)) {
+                    $check['marks'] = array_values(array_map(
+                        static fn ($m): array => ['label' => (string) ($m['label'] ?? ''), 'ok' => !empty($m['ok'])],
+                        array_filter($c['marks'], 'is_array')
+                    ));
+                }
+                if (is_array($c['details'] ?? null)) {
+                    $check['details'] = array_values(array_map('strval', $c['details']));
+                }
+                $checks[] = $check;
             }
         }
 

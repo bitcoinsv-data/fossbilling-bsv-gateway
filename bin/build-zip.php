@@ -14,7 +14,6 @@ declare(strict_types=1);
 const FILES = [
     'manifest.json', 'Bitcoinsv.php', 'bitcoinsv.png', 'icon.png', 'LICENSE', 'README.md', 'CHANGELOG.md',
     'module/manifest.json', 'module/Service.php', 'module/Api/Guest.php', 'module/Api/Admin.php',
-    'module/templates/email/mod_bitcoinsv_payment_alert.html.twig',
 ];
 
 function fail(string $message): never

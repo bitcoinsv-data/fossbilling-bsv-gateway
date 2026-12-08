@@ -27,7 +27,7 @@ class Guest extends \FOSSBilling\Api\AbstractApi
         $invoiceId = (int) ($data['invoice_id'] ?? 0);
         $token = is_string($data['token'] ?? null) ? $data['token'] : '';
         $action = is_string($data['action'] ?? null) ? $data['action'] : '';
-        if ($gatewayId <= 0 || $invoiceId <= 0 || $token === '' || !in_array($action, ['', 'check', 'requote'], true)) {
+        if ($gatewayId <= 0 || $invoiceId <= 0 || $token === '' || !in_array($action, ['', 'requote'], true)) {
             return ['stale' => true];
         }
         if (!\Box\Mod\Bitcoinsv\Service::loadAdapter()) {

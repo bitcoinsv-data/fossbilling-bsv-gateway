@@ -7,7 +7,7 @@ declare(strict_types=1);
  * invalid alert, the primary and fallback rate source, and the "Paid over" flag.
  */
 
-const SF_Q = 71_428_571;
+const SF_Q = 71_428_572;
 
 function sfOpen(Rig $rig, int $id, float $total = 10.0): string
 {
@@ -36,7 +36,7 @@ function sfRecord(Rig $rig, int $invoice): object
     return $rig->db->models['Transaction'][(int) $rig->row($invoice)['fb_transaction_id']];
 }
 
-function sfApi(array $options = []): array
+function sfApi(): array
 {
     $t = (object) ['now' => 1_800_000_000];
     $di = new Pimple\Container();
@@ -45,7 +45,7 @@ function sfApi(array $options = []): array
     $http = new FakeHttp();
     $di['cache'] = $cache;
     $di['http_client'] = $http;
-    $api = new Payment_Adapter_Bitcoinsv_Api($di, 'main', '', '', $options);
+    $api = new Payment_Adapter_Bitcoinsv_Api($di, 'main', '');
     $api->useClock(fn (): int => $t->now);
     $http->route('GET', 'coingecko.com', function (string $url) {
         $cur = strtolower(preg_match('/vs_currencies=([a-z]+)/', $url, $m) ? $m[1] : 'usd');
@@ -63,23 +63,20 @@ function sfApi(array $options = []): array
 }
 
 // ---- F1: the warning --------------------------------------------------------------------------------------------------------
-$form = Payment_Adapter_Bitcoinsv::getConfig()['form']['min_confirmations'][1];
-assertEquals(['1', '0'], array_map('strval', array_keys($form['multiOptions'])), 'Confirmations: 1 first (the default), then 0');
-assertEquals('0 confirmations (accepts unconfirmed payments)', $form['multiOptions']['0'], 'The 0 option says it accepts unconfirmed payments');
-assertTrue(str_starts_with($form['multiOptions']['1'], '1 confirmation') && str_contains($form['multiOptions']['1'], 'recommended'), 'The 1 confirmation option is the recommended one');
-assertTrue(str_contains($form['description'], 'Choosing to accept an unconfirmed invoice can lead to double-spending and is strongly discouraged.'), 'The setting carries the BTCPay warning word for word');
+$form = Payment_Adapter_Bitcoinsv::getConfig()['form']['policy_speed'][1];
+assertEquals(['SPEED_MEDIUM', 'SPEED_HIGH', 'SPEED_LOW', 'SPEED_LOWMEDIUM'], array_keys($form['multiOptions']), 'Policy Speed: Medium first (the default)');
 
-$rig = new Rig(['min_confirmations' => '0']);
+$rig = new Rig(['policy_speed' => 'SPEED_HIGH']);
 $checks = $rig->adapter->testSetup()['checks'];
 $warn = array_values(array_filter($checks, fn (array $c): bool => $c['name'] === 'Confirmations'));
-assertTrue(count($warn) === 1 && $warn[0]['ok'] === true && str_ends_with($warn[0]['message'], 'Choosing to accept an unconfirmed invoice can lead to double-spending and is strongly discouraged.') && str_starts_with($warn[0]['message'], 'Warning: '), 'The setup check shows the warning sentence as a warning line when the saved value is 0 (the panel has no warning style)');
+assertTrue(count($warn) === 1 && $warn[0]['ok'] === null && ($warn[0]['warn'] ?? false) === true && str_contains($warn[0]['message'], 'Choosing to accept an unconfirmed invoice can lead to double-spending and is strongly discouraged.'), 'The setup check shows the warning sentence as a warning when High Speed is saved');
 $rig = new Rig();
 $checks = $rig->adapter->testSetup()['checks'];
 assertEquals([], array_values(array_filter($checks, fn (array $c): bool => $c['name'] === 'Confirmations')), 'With 1 confirmation the setup check has no warning line');
 
 // ---- F1: the lock time guard --------------------------------------------------------------------------------------------------
 $guard = function (array $lock, ?int $chainVinCount = 1) {
-    $rig = new Rig(['min_confirmations' => '0']);
+    $rig = new Rig(['policy_speed' => 'SPEED_HIGH']);
     $addr = sfOpen($rig, 1);
     $txid = $rig->pay($addr, SF_Q, false);
     $rig->chain->txs[$txid]['vin'] = $chainVinCount === 0 ? [] : [[str_repeat('ab', 32), 0]];
@@ -169,18 +166,22 @@ sfWatch($rig);
 assertTrue($rig->row(12)['invalid_at'] === null, 'One answer without the transaction flags nothing');
 sfWatch($rig);
 $row = $rig->row(12);
-$msg = 'Payment invalid: transaction ' . $txid . ' is no longer on the chain. Verify it before delivering, or ask the customer to pay again.';
+$msg = 'Payment invalid: transaction ' . $txid . ' is no longer on the chain. Do not deliver until it is back on the chain.';
 assertTrue($row['invalid_at'] !== null && $row['invalid_txid'] === $txid, 'The row is flagged invalid');
 assertEquals(0, (int) array_values($rig->store->outputs)[0]['present'], 'The output stops counting');
 assertTrue(str_contains((string) sfRecord($rig, 12)->note, $msg), 'The note of the FOSSBilling transaction carries the message');
 assertEquals([[12, $msg]], $rig->invoiceService->notes, 'The invoice gets the same note through FOSSBilling');
-assertEquals(2, count($rig->email->sent), 'Every active staff member is emailed');
-assertTrue($rig->email->sent[0]['code'] === 'mod_bitcoinsv_payment_alert' && $rig->email->sent[0]['alert_message'] === $msg && $rig->email->sent[0]['to_admin'] === 1, 'The email uses the module template and carries the message');
-assertEquals(1, count($rig->notification->messages), 'The admin notification list gets one message');
+assertTrue($rig->email->sent === [] && $rig->notification->messages === [], 'No staff email and no notification entry');
+$number = callPrivate($rig->adapter, 'invoiceNumber', $rig->db->load('Invoice', 12));
+$errorRow = $rig->db->findOne('Transaction', 'txn_id = :ref', [':ref' => $txid . ':invalid']);
+assertTrue($errorRow !== null && $errorRow->status === 'error' && $errorRow->amount === '0.00'
+    && $errorRow->error === 'Money that paid invoice #' . $number . ' left the chain (Bitcoin SV (BSV) transaction ' . $txid . '). Do not deliver until it is back on the chain.', 'A separate Error transaction with amount 0 says the money left the chain');
+assertEquals('processed', sfRecord($rig, 12)->status, 'The paying transaction stays Processed');
 assertEquals(1, count(array_filter($rig->logger->lines, fn (string $l): bool => str_starts_with($l, 'error: ') && str_contains($l, $txid))), 'An error line is logged');
 assertTrue($row['state'] === 'paid' && (int) $row['credited'] === 1 && $rig->db->load('Invoice', 12)->status === 'paid' && count($rig->store->credits) === 1, 'The invoice is not un-paid and nothing is credited again');
 sfWatch($rig);
-assertEquals(2, count($rig->email->sent), 'The alert is sent once');
+assertEquals(1, count($rig->invoiceService->notes), 'The note is written once');
+assertEquals(1, count(array_filter($rig->db->models['Transaction'], static fn (object $t): bool => str_ends_with((string) ($t->txn_id ?? ''), ':invalid'))), 'One Error transaction');
 $rig->chain->txs[$txid]['dropped'] = false;
 sfWatch($rig);
 $row = $rig->row(12);
@@ -188,19 +189,10 @@ assertTrue($row['invalid_at'] === null && $row['invalid_txid'] === null, 'When t
 assertEquals(1, (int) array_values($rig->store->outputs)[0]['present'], 'The output counts again');
 assertTrue(!str_contains((string) sfRecord($rig, 12)->note, 'Payment invalid') && str_contains((string) sfRecord($rig, 12)->note, 'Payment valid again'), 'The note says the payment is valid again');
 assertEquals(1, count(array_filter($rig->logger->lines, fn (string $l): bool => str_starts_with($l, 'info: ') && str_contains($l, 'on the chain again'))), 'The recovery is logged');
+assertEquals([[12, $msg], [12, 'Payment valid again: transaction ' . $txid . ' is back on the chain.']], $rig->invoiceService->notes, 'The invoice gets the valid again note, so it no longer ends on Do not deliver');
 assertTrue($rig->db->load('Invoice', 12)->status === 'paid' && count($rig->store->credits) === 1, 'Recovery does not credit again');
-assertEquals(2, count($rig->email->sent), 'Recovery sends no new alert');
-
-// A staff alert that fails does not stop the flag.
-$rig = new Rig();
-$rig->email->throws = true;
-$addr = sfOpen($rig, 13);
-$txid = $rig->pay($addr, SF_Q, true);
-sfPoll($rig, 13);
-$rig->chain->drop($txid);
-sfWatch($rig);
-sfWatch($rig);
-assertTrue($rig->row(13)['invalid_at'] !== null && count(array_filter($rig->logger->lines, fn (string $l): bool => str_contains($l, 'Could not email the staff'))) === 1, 'A failing email is logged and the flag stays set');
+assertTrue($rig->db->findOne('Transaction', 'txn_id = :ref', [':ref' => $txid . ':invalid']) === null && in_array('Transaction:' . $errorRow->id, $rig->db->trashed, true), 'When the payment is back the Error transaction is removed');
+assertTrue($rig->email->sent === [] && $rig->notification->messages === [], 'Recovery sends nothing');
 
 // An unpaid invoice whose payment vanishes is dropped without an alert, as before.
 $rig = new Rig();
@@ -220,57 +212,27 @@ foreach (['lock_signal', 'conf6_at', 'invalid_at', 'invalid_txid', 'paid_over', 
 
 // ---- F3: rate sources --------------------------------------------------------------------------------------------------------
 $cfg = Payment_Adapter_Bitcoinsv::getConfig()['form'];
-assertEquals(['coingecko', 'bananablocks', 'whatsonchain'], array_keys($cfg['rate_source'][1]['multiOptions']), 'rate_source: CoinGecko first (the default)');
-assertEquals('CoinGecko (any currency)', $cfg['rate_source'][1]['multiOptions']['coingecko'], 'rate_source: CoinGecko label');
-assertEquals('BananaBlocks (USD, EUR, GBP, CAD, AUD, JPY, CNY)', $cfg['rate_source'][1]['multiOptions']['bananablocks'], 'rate_source: BananaBlocks label lists its currencies');
-assertEquals('WhatsOnChain (USD only)', $cfg['rate_source'][1]['multiOptions']['whatsonchain'], 'rate_source: WhatsOnChain label');
-assertEquals(['none', 'coingecko', 'bananablocks', 'whatsonchain'], array_keys($cfg['rate_fallback'][1]['multiOptions']), 'rate_fallback: none first (the default)');
-assertEquals('Used only when the primary source gives no price.', $cfg['rate_fallback'][1]['description'], 'rate_fallback description');
-
+assertTrue(!isset($cfg['rate_source']) && !isset($cfg['rate_fallback']), 'The form has no rate source settings');
 [$api, $http] = sfApi();
-assertEquals(['rate' => 20.0, 'source' => 'coingecko'], $api->rateQuote('USD'), 'Without settings the price comes from CoinGecko');
-assertEquals(0, $http->count('bananablocks') + $http->count('whatsonchain'), 'Without settings no other source is asked');
-[$api, $http] = sfApi(['rate_source' => 'nonsense', 'rate_fallback' => 'nonsense']);
-assertEquals('coingecko', $api->rateQuote('USD')['source'] ?? null, 'Unknown settings fall back to the defaults');
+assertEquals(['rate' => 20.0, 'source' => 'coingecko'], $api->rateQuote('USD'), 'The price comes from CoinGecko first');
+assertEquals(0, $http->count('bananablocks') + $http->count('whatsonchain'), 'No other source is asked when CoinGecko answers');
+[$api, $http] = sfApi();
+$http->route('GET', 'coingecko.com', fn () => [503, '']);
+assertEquals('bananablocks', $api->rateQuote('EUR')['source'] ?? null, 'BananaBlocks answers when CoinGecko has no price');
+[$api, $http] = sfApi();
+$http->route('GET', 'coingecko.com', fn () => [503, '']);
+$http->route('GET', 'bananablocks.com/api/v1/exchangerate', fn () => [503, '']);
+assertEquals(null, $api->rateQuote('USD'), 'No price when both sources fail');
+assertEquals(0, $http->count('api.whatsonchain.com'), 'WhatsOnChain is never asked for a price');
 
-[$api, $http] = sfApi(['rate_source' => 'bananablocks']);
-assertEquals('bananablocks', $api->rateQuote('EUR')['source'] ?? null, 'Primary BananaBlocks answers for EUR');
-assertEquals(0, $http->count('coingecko'), 'The fallback is not asked when the primary answers');
-[$api, $http] = sfApi(['rate_source' => 'bananablocks']);
-$http->route('GET', 'bananablocks.com/api/v1/exchangerate', fn () => [503, '']);
-assertEquals(null, $api->rateQuote('USD'), 'No fallback: a primary without a price means no price');
-assertEquals(0, $http->count('coingecko') + $http->count('api.whatsonchain.com'), 'No fallback is asked when none is set');
-[$api, $http] = sfApi(['rate_source' => 'bananablocks', 'rate_fallback' => 'coingecko']);
-$http->route('GET', 'bananablocks.com/api/v1/exchangerate', fn () => [503, '']);
-assertEquals(['rate' => 20.0, 'source' => 'coingecko'], $api->rateQuote('USD'), 'The fallback answers when the primary gives no price');
-[$api, $http] = sfApi(['rate_source' => 'whatsonchain', 'rate_fallback' => 'coingecko']);
-assertEquals('coingecko', $api->rateQuote('EUR')['source'] ?? null, 'A primary that does not have the currency is skipped');
-assertEquals(0, $http->count('api.whatsonchain.com'), 'WhatsOnChain is not asked for EUR');
-[$api, $http] = sfApi(['rate_source' => 'whatsonchain', 'rate_fallback' => 'bananablocks']);
-assertEquals('whatsonchain', $api->rateQuote('USD')['source'] ?? null, 'WhatsOnChain primary answers for USD');
-assertEquals(0, $http->count('bananablocks'), 'The fallback is not asked');
-[$api, $http] = sfApi(['rate_source' => 'whatsonchain', 'rate_fallback' => 'bananablocks']);
-$http->route('GET', 'api.whatsonchain.com/v1/bsv/main/exchangerate', fn () => [503, '']);
-assertEquals('bananablocks', $api->rateQuote('USD')['source'] ?? null, 'BananaBlocks fallback answers when WhatsOnChain has no price');
-[$api, $http] = sfApi(['rate_source' => 'coingecko', 'rate_fallback' => 'coingecko']);
-$http->route('GET', 'coingecko.com', fn () => [500, '']);
-assertEquals(null, $api->rateQuote('USD'), 'A fallback equal to the primary is not asked a second time');
-assertEquals(1, $http->count('coingecko'), 'CoinGecko was asked once');
-[$api, $http] = sfApi(['rate_source' => 'bananablocks', 'rate_fallback' => 'whatsonchain']);
-$http->route('GET', 'bananablocks.com/api/v1/exchangerate', fn () => [503, '']);
-assertEquals(null, $api->rateQuote('EUR'), 'A fallback that does not have the currency gives no price either');
-assertEquals(0, $http->count('api.whatsonchain.com'), 'WhatsOnChain is not asked for EUR as fallback');
-
-// The adapter hands its settings to the rate code, and a blank saved value is the default.
-$rig = new Rig(['rate_source' => '', 'rate_fallback' => '']);
+$rig = new Rig();
 $addr = sfOpen($rig, 20);
-assertEquals('coingecko', $rig->row(20)['quote_source'], 'An install without the new keys is priced by CoinGecko');
+assertEquals('coingecko', $rig->row(20)['quote_source'], 'An invoice is priced by CoinGecko');
 assertEquals('coingecko', $rig->pageData($rig->html(20))['powered_by'], 'The CoinGecko credit shows when CoinGecko set the price');
-$rig = new Rig(['rate_source' => 'bananablocks', 'rate_fallback' => 'coingecko']);
-$rig->bbRate = false;
+$rig = new Rig();
+$rig->cgRate = false;
 $addr = sfOpen($rig, 21);
-assertEquals('coingecko', $rig->row(21)['quote_source'], 'The fallback price is recorded as coming from CoinGecko');
-assertEquals('coingecko', $rig->pageData($rig->html(21))['powered_by'], 'The CoinGecko credit shows when the fallback set the price');
+assertEquals('bananablocks', $rig->row(21)['quote_source'], 'The BananaBlocks price is recorded as coming from BananaBlocks');
 
 // ---- F4: Paid over -----------------------------------------------------------------------------------------------------------
 $rig = new Rig();
@@ -278,21 +240,23 @@ $addr = sfOpen($rig, 30);
 $rig->pay($addr, SF_Q + 5_000_000, true);
 $r = sfPoll($rig, 30);
 $row = $rig->row(30);
-$over = 'Paid over: 5000000 satoshis (0.70 USD) more than due. Refund the extra from your wallet if needed.';
+$over = 'Paid over: 5000000 satoshis (0.70 USD) more than due.';
 assertTrue($r['state'] === 'paid' && count($rig->store->credits) === 1 && (float) $rig->store->credits[0]['amount'] === 10.0, 'An overpaid invoice is paid and credited its total');
 assertTrue((int) $row['paid_over'] === 5_000_000 && (float) $row['paid_over_fiat'] === 0.70, 'The row records the extra satoshis and their value');
 assertTrue(str_contains((string) sfRecord($rig, 30)->note, $over), 'The transaction note says Paid over');
-assertTrue(count($rig->email->sent) === 2 && $rig->email->sent[0]['alert_message'] === $over && count($rig->notification->messages) === 1, 'The admin alert carries the same sentence');
+assertTrue($rig->email->sent === [] && $rig->notification->messages === [], 'No staff email and no notification entry');
+$overTx = array_values($rig->store->outputs)[0]['txid'];
+assertEquals([[30, 'Bitcoin SV (BSV) overpayment: received 0.76428572 BSV; expected 0.71428572 BSV to ' . $addr . ' (tx ' . $overTx . '). Invoice credited for the invoice total only.']], $rig->invoiceService->notes, 'The invoice gets the overpayment note');
 assertEquals('paid', $row['state'], 'The row is paid');
 sfWatch($rig);
-assertTrue(str_contains((string) sfRecord($rig, 30)->note, $over) && count($rig->email->sent) === 2, 'The flag stays in the note and is alerted once');
+assertTrue(str_contains((string) sfRecord($rig, 30)->note, $over) && count($rig->invoiceService->notes) === 1, 'The flag stays in the note and the invoice note is written once');
 
 $rig = new Rig();
 $addr = sfOpen($rig, 31);
 $rig->pay($addr, SF_Q, true);
 sfPoll($rig, 31);
 assertTrue((int) $rig->row(31)['paid_over'] === 0 && !str_contains((string) sfRecord($rig, 31)->note, 'Paid over') && count($rig->email->sent) === 0, 'An exact payment is not flagged');
-$rig = new Rig();
+$rig = new Rig(['underpayment_tolerance_pct' => '5']);
 $addr = sfOpen($rig, 32);
 $rig->pay($addr, SF_Q - 500_000, true);
 $r = sfPoll($rig, 32);
@@ -300,7 +264,7 @@ assertTrue($r['state'] === 'paid' && (int) $rig->row(32)['paid_over'] === 0 && c
 
 // ---- Review fixes ------------------------------------------------------------------------------------------------------------
 // An unpaid invoice never keeps a vanished payment, even when no other provider can be asked.
-$rig = new Rig(['min_confirmations' => '0']);
+$rig = new Rig(['policy_speed' => 'SPEED_HIGH']);
 $addr = sfOpen($rig, 40);
 $t1 = $rig->pay($addr, intdiv(SF_Q, 2), false);
 assertEquals('partial', sfPoll($rig, 40)['state'], 'Setup: half paid');
@@ -315,7 +279,7 @@ $rig->pay($addr, SF_Q - intdiv(SF_Q, 2), false);
 $r = sfPoll($rig, 40, 130);
 assertTrue($r['state'] !== 'paid' && count($rig->store->credits) === 0 && $rig->db->load('Invoice', 40)->status === 'unpaid', 'The other half alone does not settle the invoice');
 // A stale provider that still has the unpaid payment does not keep it either.
-$rig = new Rig(['min_confirmations' => '0']);
+$rig = new Rig(['policy_speed' => 'SPEED_HIGH']);
 $addr = sfOpen($rig, 41);
 $t1 = $rig->pay($addr, intdiv(SF_Q, 2), false);
 sfPoll($rig, 41);
@@ -396,19 +360,8 @@ $rig->chain->drop($txid);
 sfWatch($rig);
 sfWatch($rig);
 sfWatch($rig);
-assertTrue($rig->row(46)['invalid_at'] !== null && count($rig->email->sent) === 2 && count($rig->notification->messages) === 1 && count($rig->invoiceService->notes) === 1, 'Two outputs of one transaction: one alert');
+assertTrue($rig->row(46)['invalid_at'] !== null && $rig->email->sent === [] && count($rig->invoiceService->notes) === 1 && count(array_filter($rig->db->models['Transaction'], static fn (object $t): bool => str_ends_with((string) ($t->txn_id ?? ''), ':invalid'))) === 1, 'Two outputs of one transaction: one note and one Error transaction');
 
-// Email: the template link, the cron path and a refused send.
-$twig = (string) file_get_contents(__DIR__ . '/../module/templates/email/mod_bitcoinsv_payment_alert.html.twig');
-assertTrue(str_contains($twig, 'invoice/manage/#{invoice_id'), 'The email links to the admin invoice page invoice/manage/<id>');
+// The cron pass makes sure the module files are in place.
 $body = (string) file_get_contents(__DIR__ . '/../Bitcoinsv.php');
-assertTrue(preg_match('/public function recheckPending\(\): void\s*\{[^}]*self::ensureModuleFiles\(\);/s', $body) === 1, 'The cron pass makes sure the module files, including the email template, are in place');
-$rig = new Rig();
-$rig->email->returns = false;
-$addr = sfOpen($rig, 47);
-$txid = $rig->pay($addr, SF_Q, true);
-sfPoll($rig, 47);
-$rig->chain->drop($txid);
-sfWatch($rig);
-sfWatch($rig);
-assertTrue(count(array_filter($rig->logger->lines, fn (string $l): bool => str_starts_with($l, 'warning: ') && str_contains($l, 'was not sent'))) >= 1, 'A staff email that FOSSBilling does not send is logged');
+assertTrue(preg_match('/public function recheckPending\(\): void\s*\{[^}]*self::ensureModuleFiles\(\);/s', $body) === 1, 'The cron pass makes sure the module files are in place');

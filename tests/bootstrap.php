@@ -84,17 +84,37 @@ function callPrivate(object|string $target, string $method, mixed ...$args): mix
     return $ref->isStatic() ? $ref->invoke(null, ...$args) : $ref->invoke($target, ...$args);
 }
 
+function propertyOf(object $target, string $property): ReflectionProperty
+{
+    for ($class = new ReflectionClass($target); $class !== false; $class = $class->getParentClass()) {
+        if ($class->hasProperty($property)) {
+            return $class->getProperty($property);
+        }
+    }
+
+    throw new ReflectionException('No property ' . $property);
+}
+
 function setPrivate(object $target, string $property, mixed $value): void
 {
-    $ref = new ReflectionProperty($target, $property);
-    $ref->setValue($target, $value);
+    propertyOf($target, $property)->setValue($target, $value);
 }
 
 function getPrivate(object $target, string $property): mixed
 {
-    $ref = new ReflectionProperty($target, $property);
+    return propertyOf($target, $property)->getValue($target);
+}
 
-    return $ref->getValue($target);
+/** The API client, asking only the chain data services named in $only. For tests of one service. */
+class RestrictedApi extends Payment_Adapter_Bitcoinsv_Api
+{
+    /** @var list<string> */
+    public array $only = ['whatsonchain', 'bananablocks', 'bitails'];
+
+    public function providers(): array
+    {
+        return array_values(array_filter(parent::providers(), fn ($p): bool => in_array($p->name(), $this->only, true)));
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -252,6 +272,8 @@ class FakeChain
     public array $fail = [];
     public int $seq = 0;
     public int $now = 0;
+    /** Whether BananaBlocks answers its chain calls with the same data as WhatsOnChain. Off: it answers 503. */
+    public bool $bbChain = false;
     /** @var array<string, array{locktime: ?int, sequence: ?int}> txid => lock time and input sequence the answer carries (null: not sent) */
     public array $lock = [];
 
@@ -305,6 +327,9 @@ class FakeChain
     public function install(FakeHttp $http): void
     {
         $http->route('POST', '/addresses/history/all', function (string $url, array $o) {
+            if (!$this->bbChain && str_contains($url, 'bananablocks.com')) {
+                return [503, ''];
+            }
             if ($f = $this->failure('history')) {
                 return $f;
             }
@@ -338,6 +363,9 @@ class FakeChain
             return [200, json_encode($reply)];
         });
         $http->route('POST', '/txs', function (string $url, array $o) {
+            if (!$this->bbChain && str_contains($url, 'bananablocks.com')) {
+                return [503, ''];
+            }
             if ($f = $this->failure('txs')) {
                 return $f;
             }
@@ -381,7 +409,10 @@ class FakeChain
 
             return [200, json_encode($reply)];
         });
-        $http->route('GET', '/chain/info', function () {
+        $http->route('GET', '/chain/info', function (string $url) {
+            if (!$this->bbChain && str_contains($url, 'bananablocks.com')) {
+                return [503, ''];
+            }
             if ($f = $this->failure('chain')) {
                 return $f;
             }
@@ -487,18 +518,6 @@ class FakeStore extends Payment_Adapter_Bitcoinsv_Store
         return $max;
     }
 
-    public function maxPaidIndex(string $fp): ?int
-    {
-        $max = null;
-        foreach ($this->invoices as $r) {
-            if ($r['xpub_fp'] === $fp && (int) $r['received_sats'] > 0) {
-                $max = max($max ?? -1, (int) $r['addr_index']);
-            }
-        }
-
-        return $max;
-    }
-
     public function insertInvoiceRow(array $f): int
     {
         foreach ($this->invoices as $r) {
@@ -515,6 +534,7 @@ class FakeStore extends Payment_Adapter_Bitcoinsv_Store
             'next_check_at' => 0, 'check_errors' => 0, 'last_error' => null, 'received_sats' => 0, 'confirmed_sats' => 0,
             'fb_transaction_id' => null, 'credited' => 0, 'paid_at' => null, 'watch_until' => null,
             'invalid_at' => null, 'invalid_txid' => null, 'paid_over' => 0, 'paid_over_fiat' => null,
+            'outcome' => null, 'dropped_at' => null,
         ];
         $this->invoices[$id] = ['id' => $id] + $f + $defaults;
 
@@ -563,7 +583,7 @@ class FakeStore extends Payment_Adapter_Bitcoinsv_Store
     public function listWatchRows(int $gw, int $now): array
     {
         $rows = array_filter($this->invoices, static fn (array $r): bool => (int) $r['gateway_id'] === $gw
-            && in_array($r['state'], ['paid', 'closed'], true)
+            && (in_array($r['state'], ['paid', 'closed'], true) || ($r['state'] === 'review' && !empty($r['outcome'])))
             && $r['watch_until'] !== null && (int) $r['watch_until'] > $now && (int) $r['next_check_at'] <= $now);
         usort($rows, static fn (array $a, array $b): int => [$a['next_check_at'], $a['id']] <=> [$b['next_check_at'], $b['id']]);
 
@@ -622,9 +642,18 @@ class FakeDb
         return (int) $model->id;
     }
 
-    /** Only the Extension lookup of the module activation is needed: type and name. */
+    /** The Extension lookup of the module activation (type and name) and the Transaction lookup by txn_id. */
     public function findOne(string $type, string $sql, array $params = []): ?object
     {
+        if ($type === 'Transaction') {
+            foreach ($this->models[$type] ?? [] as $m) {
+                if (($m->txn_id ?? null) === ($params[':ref'] ?? null)) {
+                    return $m;
+                }
+            }
+
+            return null;
+        }
         foreach ($this->models[$type] ?? [] as $m) {
             if ($type === 'Extension' && ($m->type ?? null) === ($params[0] ?? null) && ($m->name ?? null) === ($params[1] ?? null)) {
                 return $m;
@@ -807,8 +836,15 @@ class FakeStaffDbal
         return 1;
     }
 
+    /** @var list<string> the currencies set up in FOSSBilling */
+    public array $currencies = ['USD'];
+
     public function fetchFirstColumn(string $sql, array $params = []): array
     {
+        if (str_contains($sql, 'currency')) {
+            return $this->currencies;
+        }
+
         return $this->adminIds;
     }
 }
@@ -879,6 +915,8 @@ class Rig
     public bool $bbRate = true;
     /** Whether the fake WhatsOnChain rate route answers. */
     public bool $wocRate = false;
+    /** Whether the fake CoinGecko route answers. */
+    public bool $cgRate = true;
 
     public const XPUB = 'xpub6DSnuwAMMBJWm4XLXkTedi9j3yWFC7SNrD8AqNcgrCa79pZYYjGjSRJ1KTj9XqpCJt7JEfzaioWenqahJus47TCpxZvKtQK17GDMyFV44dM';
     public const ADDR0 = '1NuJN3KFU3L18DM4aH667FzYF81JzCAUYa';
@@ -926,9 +964,8 @@ class Rig
         // Default: the companion module is installed at the bundled version and was seen active once.
         $bundled = json_decode((string) file_get_contents(__DIR__ . '/../module/manifest.json'), true);
         $this->db->put('Extension', (object) ['id' => 1, 'type' => 'mod', 'name' => 'bitcoinsv', 'status' => 'installed', 'version' => (string) $bundled['version']]);
-        $this->system->params[Payment_Adapter_Bitcoinsv::MODULE_AUTO_PARAM] = '2026-12-01 10:00:00';
         $config += [
-            'xpub' => self::XPUB, 'gateway_id' => $gatewayId, 'woc_api_key' => 'test-key', 'chain_fallback' => '0', 'rate_source' => 'bananablocks', 'rate_fallback' => 'coingecko', 'notify_url' => 'http://billing.test/ipn.php?gateway_id=' . $gatewayId,
+            'xpub' => self::XPUB, 'gateway_id' => $gatewayId, 'notify_url' => 'http://billing.test/ipn.php?gateway_id=' . $gatewayId,
             'thankyou_url' => 'http://billing.test/thanks', 'return_url' => 'http://billing.test/return',
         ];
         $this->adapter = new Payment_Adapter_Bitcoinsv($config);
@@ -944,6 +981,9 @@ class Rig
     public function installRates(): void
     {
         $this->http->route('GET', 'coingecko.com', function (string $url) {
+            if (!$this->cgRate) {
+                return [503, ''];
+            }
             $cur = strtolower(preg_match('/vs_currencies=([a-z]+)/', $url, $m) ? $m[1] : 'usd');
             if (isset($this->rates[strtoupper($cur)])) {
                 return [200, json_encode(['bitcoin-cash-sv' => [$cur => $this->rates[strtoupper($cur)]]])];

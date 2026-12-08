@@ -51,49 +51,43 @@ class Payment_Adapter_Bitcoinsv
     private const XPRV_VERSIONS = ['0488ade4', '04358394', '049d7878', '04b2430c'];
 
     private const QUOTE_TTL = 900;
-    private const MIN_QUOTE_SATS = 546;
     private const SATOSHIS_PER_BSV = 100_000_000;
-    private const DEFAULT_TOLERANCE_PCT = 1.0;
-    private const MAX_TOLERANCE_PCT = 5.0;
+    private const DEFAULT_TOLERANCE_PCT = 0.0;
+    private const MAX_TOLERANCE_PCT = 100.0;
     private const RECHECK_ACTIVE = 20;
     private const RECHECK_SEEN = 60;
     private const PAGE_RECHECK_MIN_AGE = 10;
     private const ACTION_RECHECK_MIN_AGE = 5;
-    private const ACTIVE_DAYS = 7;
     private const MAX_OUTPUTS_PER_INVOICE = 200;
     private const MAX_NEW_TXIDS_PER_CHECK = 20;
     private const BATCH_MAX_ROWS = 100;
     private const BATCH_CHUNK = 20;
     private const BATCH_MIN_INTERVAL = 60;
-    private const CRON_FRESH = 900;
-    private const CRON_GAP = 240;
-    private const LATE_SLACK = 300;
-    private const WATCH_DAYS = 7;
+    private const MONITOR = 86400;
     private const WATCH_INTERVAL = 1800;
     private const MISSING_AFTER = 120;
-    /** BitPay credits a merchant after six confirmations whatever the speed setting. */
+    /** A payment is tracked until it has six confirmations, whatever the Policy Speed. */
     private const SETTLED_CONFIRMATIONS = 6;
-    private const LONG_LATE = 86400;
-    private const GAP_WARN = 20;
     private const CODE_SUBSCRIPTION = 7304;
-    private const CODE_BAD_TOTAL = 7305;
     private const CODE_NO_SALT = 7306;
     private const CODE_CONFIG = 4001;
-    private const CODE_START_INDEX = 4002;
     private const CODE_TOLERANCE = 4003;
     private const CODE_CONFIRMATIONS = 4004;
     private const MAX_INDEX = 2147483647;
+    /** Policy Speed choice => confirmations. */
+    private const POLICY_SPEEDS = ['SPEED_HIGH' => 0, 'SPEED_MEDIUM' => 1, 'SPEED_LOWMEDIUM' => 2, 'SPEED_LOW' => 6];
 
     private ?Payment_Adapter_Bitcoinsv_Store $store = null;
     /** @var array<string, Payment_Adapter_Bitcoinsv_Api> */
     private array $apis = [];
     private ?\Closure $clock = null;
     private ?\Closure $sleeper = null;
+    /** @var array<string, array> history answers read while an address was chosen, by address */
+    private array $scanned = [];
 
     private static bool $moduleChecked = false;
     private static ?string $moduleError = null;
 
-    private int $startIndex = 0;
     private int $minConfirmations = 1;
     private float $tolerancePct = self::DEFAULT_TOLERANCE_PCT;
 
@@ -107,24 +101,16 @@ class Payment_Adapter_Bitcoinsv
             );
         }
 
-        $xpub = trim((string) ($this->config['xpub'] ?? ''));
-        if ($xpub === '') {
+        $testMode = !empty($this->config['test_mode']);
+        $key = trim((string) ($this->config[$testMode ? 'tpub' : 'xpub'] ?? ''));
+        if ($key === '') {
             throw new Payment_Exception(
                 'The ":pay_gateway" payment gateway is not fully configured. Please configure the :missing',
-                [':pay_gateway' => 'Bitcoin SV (BSV)', ':missing' => 'Account extended public key (xpub)'],
+                [':pay_gateway' => 'Bitcoin SV (BSV)', ':missing' => $testMode ? 'Test account extended public key (tpub)' : 'Account extended public key (xpub)'],
                 self::CODE_CONFIG
             );
         }
-        self::validateExtendedPublicKey($xpub, !empty($this->config['test_mode']));
-
-        $start = trim((string) ($this->config['start_index'] ?? ''));
-        if ($start === '') {
-            $this->startIndex = 0;
-        } elseif (preg_match('/^\d{1,10}$/', $start) === 1 && (int) $start <= self::MAX_INDEX) {
-            $this->startIndex = (int) $start;
-        } else {
-            throw new Payment_Exception('The start index must be a whole number from 0 to 2147483647.', null, self::CODE_START_INDEX);
-        }
+        self::validateExtendedPublicKey($key, $testMode);
 
         $tol = trim((string) ($this->config['underpayment_tolerance_pct'] ?? ''));
         if ($tol === '') {
@@ -132,21 +118,16 @@ class Payment_Adapter_Bitcoinsv
         } elseif (is_numeric($tol) && (float) $tol >= 0.0 && (float) $tol <= self::MAX_TOLERANCE_PCT) {
             $this->tolerancePct = (float) $tol;
         } else {
-            throw new Payment_Exception('The payment tolerance must be a number from 0 to 5.', null, self::CODE_TOLERANCE);
+            throw new Payment_Exception('The underpayment tolerance must be a number from 0 to 100.', null, self::CODE_TOLERANCE);
         }
 
-        $provider = trim((string) ($this->config['chain_provider'] ?? ''));
-        if ($provider !== '' && !in_array($provider, ['whatsonchain', 'bananablocks'], true)) {
-            throw new Payment_Exception('The chain data provider must be WhatsOnChain or BananaBlocks.', null, self::CODE_CONFIG);
-        }
-
-        $conf = trim((string) ($this->config['min_confirmations'] ?? ''));
-        if ($conf === '') {
-            $this->minConfirmations = 1;
-        } elseif ($conf === '0' || $conf === '1') {
-            $this->minConfirmations = (int) $conf;
+        $speed = trim((string) ($this->config['policy_speed'] ?? ''));
+        if ($speed === '') {
+            $this->minConfirmations = self::POLICY_SPEEDS['SPEED_MEDIUM'];
+        } elseif (isset(self::POLICY_SPEEDS[$speed])) {
+            $this->minConfirmations = self::POLICY_SPEEDS[$speed];
         } else {
-            throw new Payment_Exception('Required confirmations must be 0 or 1.', null, self::CODE_CONFIRMATIONS);
+            throw new Payment_Exception('Required confirmations must be 0, 1, 2 or 6.', null, self::CODE_CONFIRMATIONS);
         }
     }
 
@@ -173,7 +154,7 @@ class Payment_Adapter_Bitcoinsv
             'can_load_in_iframe' => true,
             'supports_one_time_payments' => true,
             'supports_subscriptions' => false,
-            'description' => 'Accept Bitcoin SV (BSV) payments to your own wallet. Each invoice gets its own address from your account xpub. Pending payments are checked on FOSSBilling\'s cron job, so no extra cron line is needed.' . self::moduleNotice() . self::setupPanel(),
+            'description' => 'Accept Bitcoin SV (BSV) payments on FOSSBilling invoices, straight into your own wallet.' . self::moduleNotice() . self::setupPanel(),
             'logo' => [
                 'logo' => 'Bitcoinsv/bitcoinsv.png',
                 'height' => '48px',
@@ -184,130 +165,46 @@ class Payment_Adapter_Bitcoinsv
                     'password',
                     [
                         'label' => 'Account extended public key (xpub)',
-                        'description' => "**Use an xpub from a wallet used only for this store.** Do not use that wallet's Receive tab and do not give its addresses to anyone. The gateway hands them out to invoices, and money sent to them for other reasons can be counted as an invoice payment.\n\nPaste the account xpub. In Test Mode, paste a tpub. Never paste a private key (xprv).\n\nEach invoice that opens the BSV payment page gets the next address of the receiving chain (m/0/N). Wallets watch only a limited number of unused addresses ahead, often 20. Use a wallet where you can raise this limit (the gap limit), and set it above the number of invoices that may stay unpaid. The gateway writes a warning to the log when an address is more than 20 past the last paid one.\n\nAfter you save the settings, press Test setup and compare the addresses it shows with your wallet.",
-                        'required' => true,
+                        'description' => 'Note: Never enter a seed phrase or private key, the Bitcoin SV (BSV) gateway never asks you to.',
+                        'required_when' => ['enabled' => true, 'test_mode' => false],
                         'secret' => true,
                     ],
                 ],
-                'start_index' => [
-                    'text',
+                'tpub' => [
+                    'password',
                     [
-                        'label' => 'Start index',
-                        'description' => 'The first address index (N in m/0/N) this gateway may use. Default 0. If the wallet already gave out addresses, enter a number above the highest one. The gateway never uses an index twice.',
-                        'required' => false,
+                        'label' => 'Test account extended public key (tpub)',
+                        'description' => 'Note: Never enter a seed phrase or private key, the Bitcoin SV (BSV) gateway never asks you to.',
+                        'required_when' => ['enabled' => true, 'test_mode' => true],
+                        'secret' => true,
                     ],
                 ],
-                'min_confirmations' => [
+                'policy_speed' => [
                     'select',
                     [
-                        'label' => 'Required confirmations',
                         'multiOptions' => [
-                            '1' => '1 confirmation (about 10 minutes, recommended)',
-                            '0' => '0 confirmations (accepts unconfirmed payments)',
+                            'SPEED_MEDIUM' => 'Medium Speed',
+                            'SPEED_HIGH' => 'High Speed',
+                            'SPEED_LOW' => 'Low Speed',
+                            'SPEED_LOWMEDIUM' => 'Low Medium Speed',
                         ],
-                        'description' => self::ZERO_CONFIRMATION_WARNING . ' A payment whose transaction signals a lock time still waits for 1 confirmation.',
-                        'required' => false,
+                        'label' => 'Policy Speed',
                     ],
                 ],
                 'underpayment_tolerance_pct' => [
                     'text',
                     [
-                        'label' => 'Payment tolerance (%)',
-                        'description' => 'Payments short by up to this percentage are accepted as full payment. Default 1. Allowed 0 to 5.',
+                        'label' => 'Underpayment Tolerance (%)',
+                        'description' => 'Percentage of invoice total by which an underpayment is still accepted (e.g. 2 = accept if paid ≥98%). Set to 0 to require exact amount.',
                         'required' => false,
-                    ],
-                ],
-                'chain_provider' => [
-                    'select',
-                    [
-                        'label' => 'Chain data provider',
-                        'multiOptions' => [
-                            'whatsonchain' => 'WhatsOnChain',
-                            'bananablocks' => 'BananaBlocks',
-                        ],
-                        'description' => 'The service that is asked first about payments to your invoice addresses. Test Mode always uses WhatsOnChain.',
-                        'required' => false,
-                    ],
-                ],
-                'chain_fallback' => [
-                    'radio',
-                    [
-                        'label' => 'Ask the other providers when the first one fails',
-                        'multiOptions' => [
-                            '1' => 'Yes',
-                            '0' => 'No',
-                        ],
-                        'description' => 'With Yes, the other providers are asked when the first one gives no answer. With No, only the provider you chose ever receives your invoice addresses.',
-                        'required' => false,
-                    ],
-                ],
-                'rate_source' => [
-                    'select',
-                    [
-                        'label' => 'Primary rate source',
-                        'multiOptions' => self::rateSourceOptions(false),
-                        'description' => 'The service that sets the BSV price in the invoice currency. Default CoinGecko, which has a long list of currencies.',
-                        'required' => false,
-                    ],
-                ],
-                'rate_fallback' => [
-                    'select',
-                    [
-                        'label' => 'Fallback rate source',
-                        'multiOptions' => self::rateSourceOptions(true),
-                        'description' => 'Used only when the primary source gives no price.',
-                        'required' => false,
-                    ],
-                ],
-                'woc_api_key' => [
-                    'password',
-                    [
-                        'label' => 'WhatsOnChain API key (optional)',
-                        'description' => 'Sent only to WhatsOnChain, in the Authorization header. A key belongs to one network: a key that starts with testnet_ is sent only in Test Mode, and other keys only on the live network. FOSSBilling keeps a saved key when this field is left blank. To remove the key, enter none.',
-                        'required' => false,
-                        'secret' => true,
-                    ],
-                ],
-                'bananablocks_api_key' => [
-                    'password',
-                    [
-                        'label' => 'BananaBlocks API key (optional)',
-                        'description' => 'Sent only to BananaBlocks. FOSSBilling keeps a saved key when this field is left blank. To remove the key, enter none.',
-                        'required' => false,
-                        'secret' => true,
-                    ],
-                ],
-                'bitails_api_key' => [
-                    'password',
-                    [
-                        'label' => 'Bitails API key (optional)',
-                        'description' => 'Sent only to Bitails. FOSSBilling keeps a saved key when this field is left blank. To remove the key, enter none.',
-                        'required' => false,
-                        'secret' => true,
                     ],
                 ],
             ],
         ];
     }
 
-    /** The warning of BTCPay Server 2.4.7 for its unconfirmed invoice setting. */
+    /** Shown by Test setup when Policy Speed accepts unconfirmed payments. */
     public const ZERO_CONFIRMATION_WARNING = 'Choosing to accept an unconfirmed invoice can lead to double-spending and is strongly discouraged.';
-
-    /**
-     * The choices of the rate source settings, as BTCPay's Rates page offers them.
-     *
-     * @return array<string, string>
-     */
-    private static function rateSourceOptions(bool $withNone): array
-    {
-        $options = $withNone ? ['none' => 'None'] : [];
-
-        return $options + [
-            'coingecko' => 'CoinGecko (any currency)',
-            'bananablocks' => 'BananaBlocks (' . implode(', ', Payment_Adapter_Bitcoinsv_Api::BANANABLOCKS_CURRENCIES) . ')',
-            'whatsonchain' => 'WhatsOnChain (USD only)',
-        ];
-    }
 
     // ------------------------------------------------------------------
     // Companion module: files, activation, setup check
@@ -446,6 +343,8 @@ class Payment_Adapter_Bitcoinsv
                 throw new \RuntimeException('could not write ' . $rel);
             }
         }
+        // An email template of an earlier version is no longer bundled.
+        @unlink($dest . DIRECTORY_SEPARATOR . 'templates' . DIRECTORY_SEPARATOR . 'email' . DIRECTORY_SEPARATOR . 'mod_bitcoinsv_payment_alert.html.twig');
     }
 
     private static function bundledModuleVersion(): string
@@ -455,25 +354,9 @@ class Payment_Adapter_Bitcoinsv
         return is_array($manifest) ? (string) ($manifest['version'] ?? '0') : '0';
     }
 
-    /** System setting that records the first time the module was seen active. */
-    public const MODULE_AUTO_PARAM = 'bsv_gateway_module_auto';
-
-    private function moduleAutoIsSet(): bool
-    {
-        $value = $this->di['mod_service']('system')->getParamValue(self::MODULE_AUTO_PARAM, null);
-
-        return $value !== null && trim((string) $value) !== '';
-    }
-
-    private function moduleAutoSet(): void
-    {
-        $this->di['mod_service']('system')->setParamValue(self::MODULE_AUTO_PARAM, date('Y-m-d H:i:s'), true);
-    }
-
     /**
-     * Copies the bundled module files inside FOSSBilling. The module is switched on automatically
-     * only the first time. After that the admin's choice stands: when the module row is gone
-     * (Deactivate removes it), nothing is written and the payment page waits.
+     * Copies the bundled module files inside FOSSBilling and switches the module on whenever it
+     * is found off: the extension row is missing or its status is not installed.
      * Returns whether the module is active. Never throws.
      */
     private function ensureInstalled(): bool
@@ -486,25 +369,11 @@ class Payment_Adapter_Bitcoinsv
             $version = self::bundledModuleVersion();
             $db = $this->di['db'];
             $ext = $db->findOne('Extension', 'type = ? AND name = ?', ['mod', self::MODULE_ID]);
-            $isSet = $this->moduleAutoIsSet();
 
-            if ($ext) {
-                if (!$isSet) {
-                    $this->moduleAutoSet();
-                }
-                if ((string) $ext->status !== 'installed') {
-                    return false;
-                }
-                if (!$copyFailed && (string) $ext->version !== $version) {
-                    $ext->version = $version;
-                    $db->store($ext);
-                    $this->di['mod_service']('hook')->batchConnect(self::MODULE_ID);
-                }
-
+            if ($ext && (string) $ext->status === 'installed' && ($copyFailed || (string) $ext->version === $version)) {
                 return true;
             }
-
-            if ($isSet || $copyFailed) {
+            if ($copyFailed) {
                 $this->logModuleOff();
 
                 return false;
@@ -512,21 +381,23 @@ class Payment_Adapter_Bitcoinsv
 
             $locked = $this->store()->lock('fb:bsv:module', 0);
             if (!$locked) {
-                return false;
+                $ext = $db->findOne('Extension', 'type = ? AND name = ?', ['mod', self::MODULE_ID]);
+
+                return $ext && (string) $ext->status === 'installed';
             }
             try {
                 $ext = $db->findOne('Extension', 'type = ? AND name = ?', ['mod', self::MODULE_ID]);
-                if ($ext) {
-                    return (string) $ext->status === 'installed';
+                if (!$ext) {
+                    $ext = $db->dispense('Extension');
+                    $ext->type = 'mod';
+                    $ext->name = self::MODULE_ID;
                 }
-                $ext = $db->dispense('Extension');
-                $ext->type = 'mod';
-                $ext->name = self::MODULE_ID;
-                $ext->status = 'installed';
-                $ext->version = $version;
-                $db->store($ext);
-                $this->di['mod_service']('hook')->batchConnect(self::MODULE_ID);
-                $this->moduleAutoSet();
+                if ((string) ($ext->status ?? '') !== 'installed' || (string) ($ext->version ?? '') !== $version) {
+                    $ext->status = 'installed';
+                    $ext->version = $version;
+                    $db->store($ext);
+                    $this->di['mod_service']('hook')->batchConnect(self::MODULE_ID);
+                }
             } finally {
                 $this->store()->unlock('fb:bsv:module');
             }
@@ -555,21 +426,22 @@ class Payment_Adapter_Bitcoinsv
     }
 
     /**
-     * The check behind the Test setup button. It moves no money and sends each key only to its
-     * own provider. It creates the gateway's tables when they are missing. Never throws.
+     * The check behind the Test setup button. It moves no money. It switches the companion module
+     * on again when it is off, and it creates the gateway's tables when they are missing. Never throws.
      *
-     * @return array{error: list<string>, checks: list<array{name: string, ok: ?bool, message: string}>}
+     * @return array{error: list<string>, checks: list<array{name: string, ok: ?bool, message: string, warn?: bool, marks?: list<array{label: string, ok: bool}>, details?: list<string>}>}
      */
     public function testSetup(string $sampleAddress = ''): array
     {
         $checks = [];
-        $add = static function (string $name, ?bool $ok, string $message) use (&$checks): void {
-            $checks[] = ['name' => $name, 'ok' => $ok, 'message' => $message];
+        $add = static function (string $name, ?bool $ok, string $message, array $extra = []) use (&$checks): void {
+            $checks[] = ['name' => $name, 'ok' => $ok, 'message' => $message] + $extra;
         };
 
+        $active = $this->ensureInstalled();
         try {
             $row = $this->di['dbal']->fetchAssociative("SELECT status, version FROM extension WHERE type = 'mod' AND name = ?", [self::MODULE_ID]);
-            if (is_array($row) && ($row['status'] ?? '') === 'installed') {
+            if ($active && is_array($row) && ($row['status'] ?? '') === 'installed') {
                 $add('Module', true, 'Active, version ' . (string) ($row['version'] ?? ''));
             } else {
                 $add('Module', false, 'Not active. Activate Bitcoin SV (BSV) under Extensions.');
@@ -593,53 +465,68 @@ class Payment_Adapter_Bitcoinsv
         }
 
         if ($this->minConfirmations === 0) {
-            $add('Confirmations', true, 'Warning: ' . self::ZERO_CONFIRMATION_WARNING);
+            $add('Confirmations', null, self::ZERO_CONFIRMATION_WARNING, ['warn' => true]);
         }
 
         $testnet = $this->network() === 'test';
-        $add('xpub', true, 'Valid for ' . ($testnet ? 'the test network' : 'the live network') . '.');
+        $add($testnet ? 'tpub' : 'xpub', true, 'Valid for ' . ($testnet ? 'the test network' : 'the live network') . '.');
 
-        // The first receiving address of the wallet, and the address the next invoice gets.
-        $first = self::deriveAddressFromXpub($this->xpub(), 0, 0, $testnet);
-        $nextIndex = $this->startIndex;
-        try {
-            $this->store()->ensureSchema();
-            $max = $this->store()->maxIndex($this->xpubFingerprint());
-            $nextIndex = $max === null ? $this->startIndex : max($this->startIndex, $max + 1);
-        } catch (\Throwable) {
-            $nextIndex = $this->startIndex;
-        }
-        $next = $nextIndex === 0 ? $first : self::deriveAddressFromXpub($this->xpub(), 0, $nextIndex, $testnet);
-        $add('Addresses', null, 'First address (m/0/0): ' . $first . '. Next invoice address (m/0/' . $nextIndex . '): ' . $next . '.');
         $sample = trim($sampleAddress);
         if ($sample !== '') {
-            if ($sample === $first || $sample === $next) {
+            $matches = false;
+            for ($i = 0; $i < 10 && !$matches; $i++) {
+                $matches = $sample === self::deriveAddressFromXpub($this->xpub(), 0, $i, $testnet);
+            }
+            if ($matches) {
                 $add('Your address', true, 'This address matches your xpub.');
             } else {
-                $add('Your address', false, 'This address is not m/0/0 or m/0/' . $nextIndex . ' of this xpub. Check that you pasted the account xpub of this wallet.');
+                $add('Your address', false, 'This address is not one of m/0/0 to m/0/9 of this xpub. Check that you pasted the account xpub of this wallet.');
             }
+        }
+
+        try {
+            $this->store()->ensureSchema();
+        } catch (\Throwable) {
+            // The data lines below still run.
         }
 
         $api = $this->api();
-        $used = array_map(static fn ($p) => $p->name(), $api->providers());
-        $ordered = $api->providers();
-        foreach ($api->allProviders() as $p) {
-            if (!in_array($p->name(), $used, true)) {
-                $ordered[] = $p;
-            }
-        }
-        foreach ($ordered as $p) {
-            if (!in_array($p->name(), $used, true) || !$p->supportsNetwork()) {
-                $add($p->label(), null, 'Not used.');
+        $answered = false;
+        $details = [];
+        foreach ($api->providers() as $p) {
+            if (!$p->supportsNetwork()) {
                 continue;
             }
             try {
-                $add($p->label(), true, 'Answered. Block height ' . $api->probe($p->name()) . '.');
+                $api->probe($p->name());
+                $answered = true;
             } catch (Payment_Adapter_Bitcoinsv_TemporaryError $e) {
-                $add($p->label(), false, $e->getMessage());
+                $text = $e->getMessage();
+                $details[] = str_starts_with($text, $p->label()) ? $text : $p->label() . ': ' . $text;
             } catch (\Throwable) {
-                $add($p->label(), false, 'No answer.');
+                $details[] = $p->label() . ': No answer.';
             }
+        }
+        $add('Blockchain data', $answered, '', ['details' => $details]);
+
+        try {
+            $codes = array_values(array_filter(
+                array_map(static fn ($c): string => strtoupper(trim((string) $c)), $this->di['dbal']->fetchFirstColumn('SELECT code FROM currency ORDER BY code')),
+                static fn (string $c): bool => $c !== ''
+            ));
+            $marks = [];
+            $details = [];
+            foreach ($codes as $code) {
+                $errors = [];
+                $quote = $api->rateQuote($code, true, $errors);
+                $marks[] = ['label' => $code, 'ok' => $quote !== null];
+                if ($quote === null) {
+                    $details[] = $code . ': ' . implode(' ', $errors);
+                }
+            }
+            $add('Exchange rate', $details === [] && $marks !== [], '', ['marks' => $marks, 'details' => $details]);
+        } catch (\Throwable) {
+            $add('Exchange rate', false, 'Could not be read.');
         }
 
         return ['error' => [], 'checks' => $checks];
@@ -651,9 +538,9 @@ class Payment_Adapter_Bitcoinsv
             return '';
         }
 
-        return '<div class="alert alert-warning mt-2">The companion module could not be installed: '
+        return '<div class="alert alert-warning mt-2">Automatic companion-module install failed: '
             . htmlspecialchars(self::$moduleError, ENT_QUOTES, 'UTF-8')
-            . '. Copy the folder module/ of this gateway to modules/Bitcoinsv, then reload this page.</div>';
+            . '. Copy the bundled module/ folder to modules/Bitcoinsv manually, then reload this page.</div>';
     }
 
     /**
@@ -677,19 +564,30 @@ class Payment_Adapter_Bitcoinsv
   var out = document.getElementById('bsv-setup-result');
   var btn = document.getElementById('bsv-setup-test');
   var edited = false, activated = false;
+  var GREEN = '#2fb344', RED = '#d63939', ORANGE = '#b26205';
   document.addEventListener('input', function (e) {
     if (e.target && e.target.id !== 'bsv-setup-address' && e.target.closest && e.target.closest('form')) { edited = true; }
   });
   document.addEventListener('submit', function (e) {
     if (e.target && e.target.querySelector && e.target.querySelector('[name^="config["]')) { edited = false; }
   }, true);
-  function line(text, color) { var d = document.createElement('div'); d.textContent = text; if (color) { d.style.color = color; } out.appendChild(d); }
+  function line(text, color) { var d = document.createElement('div'); d.textContent = text; if (color) { d.style.color = color; } out.appendChild(d); return d; }
+  function span(row, text, color) { var s = document.createElement('span'); s.textContent = text; if (color) { s.style.color = color; } s.style.marginRight = '10px'; row.appendChild(s); }
   function show(r) {
     out.style.display = 'block'; out.textContent = '';
-    (r.error || []).forEach(function (e) { line(e, '#d63939'); });
+    (r.error || []).forEach(function (e) { line(e, RED); });
     (r.checks || []).forEach(function (c) {
-      var mark = c.ok === true ? '\u2714 ' : (c.ok === false ? '\u2716 ' : '');
-      line(mark + c.name + ': ' + c.message, c.ok === true ? '#2fb344' : (c.ok === false ? '#d63939' : null));
+      var color = c.warn ? ORANGE : (c.ok === true ? GREEN : (c.ok === false ? RED : null));
+      var row;
+      if (c.marks && c.marks.length) {
+        row = line(c.name + ': ');
+        c.marks.forEach(function (k) { span(row, k.label + ' ' + (k.ok ? '\u2714' : '\u2716'), k.ok ? GREEN : RED); });
+      } else if (c.message === '') {
+        line(c.name + ' ' + (c.ok ? '\u2714' : '\u2716'), color);
+      } else {
+        line((c.ok === true ? '\u2714 ' : (c.ok === false ? '\u2716 ' : '')) + c.name + ': ' + c.message, color);
+      }
+      (c.details || []).forEach(function (d) { line(d, RED); });
     });
   }
   function post(path, data) {
@@ -743,9 +641,10 @@ HTML;
         return !empty($this->config['test_mode']) ? 'test' : 'main';
     }
 
+    /** The account key of the current mode: the tpub in Test Mode, the xpub otherwise. */
     private function xpub(): string
     {
-        return trim((string) ($this->config['xpub'] ?? ''));
+        return trim((string) ($this->config[!empty($this->config['test_mode']) ? 'tpub' : 'xpub'] ?? ''));
     }
 
     private function xpubFingerprint(): string
@@ -775,22 +674,7 @@ HTML;
                 $value = \FOSSBilling\Config::getProperty('bsv_gateway.api_base_url', '');
                 $base = is_string($value) ? $value : '';
             }
-            $api = new Payment_Adapter_Bitcoinsv_Api(
-                $this->di,
-                $network,
-                trim((string) ($this->config['woc_api_key'] ?? '')),
-                $base,
-                [
-                    'preferred' => trim((string) ($this->config['chain_provider'] ?? '')),
-                    'fallback' => trim((string) ($this->config['chain_fallback'] ?? '')) !== '0',
-                    'rate_source' => trim((string) ($this->config['rate_source'] ?? '')),
-                    'rate_fallback' => trim((string) ($this->config['rate_fallback'] ?? '')),
-                    'keys' => [
-                        'bananablocks' => trim((string) ($this->config['bananablocks_api_key'] ?? '')),
-                        'bitails' => trim((string) ($this->config['bitails_api_key'] ?? '')),
-                    ],
-                ]
-            );
+            $api = new Payment_Adapter_Bitcoinsv_Api($this->di, $network, $base);
             if ($this->clock !== null) {
                 $api->useClock($this->clock);
             }
@@ -852,8 +736,11 @@ HTML;
     private function invoiceNumber(object $invoice): string
     {
         $nr = trim((string) ($invoice->nr ?? ''));
+        if ($nr === '') {
+            return (string) $invoice->id;
+        }
 
-        return $nr !== '' ? $nr : (string) $invoice->id;
+        return (string) ($invoice->serie ?? '') . sprintf('%05s', $nr);
     }
 
     // ------------------------------------------------------------------
@@ -869,28 +756,29 @@ HTML;
         $active = $this->ensureInstalled();
         $this->store()->ensureSchema();
         $invoice = $this->di['db']->getExistingModelById('Invoice', $invoice_id);
+        $number = $this->invoiceNumber($invoice);
         $status = (string) $invoice->status;
         if ($status === 'paid') {
-            return $this->renderCard($this->plainView('closed', 'closed_paid'), null);
+            return $this->renderCard($this->plainView('closed', 'closed_paid'), null, $number);
         }
         if ($status !== 'unpaid') {
-            return $this->renderCard($this->plainView('closed', 'closed_other'), null);
+            return $this->renderCard($this->plainView('closed', 'closed_other'), null, $number);
         }
 
         $invoiceService = $this->di['mod_service']('Invoice');
         $total = (float) $invoiceService->getTotalWithTax($invoice);
         if ($total <= 0) {
-            throw new Payment_Exception('The invoice total must be greater than zero.', null, self::CODE_BAD_TOTAL);
+            return $this->renderCard($this->plainView('unavailable', 'zero_total'), null, $number);
         }
 
         if (!$active) {
-            // The companion module is off, so nothing would watch an address. Show none.
-            return $this->renderCard($this->plainView('not_ready', 'not_ready_chain'), null);
+            // The companion module could not be switched on, so nothing would watch an address. Show none.
+            return $this->renderCard($this->plainView('unavailable', 'unavailable'), null, $number);
         }
 
         $row = $this->issueAddress($invoice);
         if ($row === null) {
-            return $this->renderCard($this->plainView('not_ready', 'not_ready_chain'), null);
+            return $this->renderCard($this->plainView('not_ready', 'not_ready_chain'), null, $number);
         }
 
         $view = $this->checkRow($row, 'page');
@@ -912,7 +800,7 @@ HTML;
             }
         }
 
-        return $this->renderCard($view, $row);
+        return $this->renderCard($view, $row, $number);
     }
 
     private function plainView(string $state, string $msg): array
@@ -923,62 +811,86 @@ HTML;
             'received_bsv' => '0.00000000', 'due_bsv' => null, 'uri' => null, 'qr' => null,
             'confirmations' => $this->minConfirmations, 'msg' => $msg,
             'retry_in' => $state === 'not_ready' ? 60 : 0, 'can_requote' => false,
+            'dropped' => false, 'txid' => null, 'outcome' => null,
         ];
     }
 
     private function labels(): array
     {
         $t = [self::class, 't'];
+        $vars = [':confirmations' => $this->minConfirmations === 1 ? '1 confirmation' : $this->minConfirmations . ' confirmations'];
+
+        $minutes = (string) intdiv(self::QUOTE_TTL, 60);
+        $store = $this->companyName();
 
         return [
             'copy' => $t('Copy'),
             'copied' => $t('Copied'),
-            'check_again' => $t('Check again'),
             'new_price' => $t('Get a new price'),
             'continue' => $t('Continue'),
-            'stopped' => $t('Still pending. Use Check again, or check your invoice later.'),
+            'stopped' => $t('Still pending. Please check your invoice later.'),
             'offline' => $t('Connection issue. Retrying.'),
-            'stale' => $t('This page is out of date. Please reload it.'),
+            'stale' => $t('This payment changed while the page was open. Reload the page and try again.'),
             'time_left' => $t('Price valid for :time'),
-            'help' => $t('If you need help, contact us with your invoice number.'),
-            'delayed' => $t('Checking the BSV network is taking longer than usual. Retrying.'),
             'rate_line' => $t('1 BSV = :rate :currency'),
+            'invoice_label' => $t('Invoice #'),
+            'txn_label' => $t('Txn ID'),
+            'dropped_banner' => $t('Your previous transaction was reverted or dropped and did not settle this invoice.'),
             'waiting' => $t('Awaiting payment'),
-            'waiting_detail' => $t('Pay within the time shown. Then keep this page open until the payment is detected.'),
+            'waiting_detail' => $t('Keep this page open while we confirm your payment.'),
             'expired' => $t('Price expired'),
             'expired_detail' => $t('Get a new price to pay with the current exchange rate.'),
-            'seen_cron' => $t('Payment detected, confirming'),
-            'seen_cron_detail' => $t('You can safely close this page. Your invoice will be marked paid after 1 confirmation.'),
-            'seen_open' => $t('Payment detected, confirming'),
-            'seen_open_detail' => $t('Keep this page open, or open it again later. Your invoice will be marked paid after 1 confirmation.'),
+            'seen' => $t('Payment detected, confirming'),
+            'seen_detail' => $t('You can safely close this page. Your invoice will be marked paid after :confirmations.', $vars),
             'seen_zero' => $t('Payment detected'),
-            'seen_zero_detail' => $t('Checking it.'),
-            'finalizing_cron' => $t('Finalizing'),
-            'finalizing_cron_detail' => $t('You can safely close this page. Your invoice will be marked paid after 1 confirmation.'),
-            'finalizing_open' => $t('Finalizing'),
-            'finalizing_open_detail' => $t('Keep this page open, or open it again later. Your invoice will be marked paid after 1 confirmation.'),
+            'seen_zero_detail' => $t('You can safely close this page. Your invoice will be marked paid as soon as it is seen on the network.'),
+            'finalizing' => $t('Finalizing'),
+            'finalizing_detail' => $t('You can safely close this page. Your invoice will be marked paid after :confirmations.', $vars),
             'finalizing_zero' => $t('Finalizing'),
-            'finalizing_zero_detail' => $t('Checking it.'),
+            'finalizing_zero_detail' => $t('You can safely close this page. Your invoice will be marked paid as soon as it is seen on the network.'),
             'finalizing_late' => $t('Finalizing'),
             'finalizing_late_detail' => $t('Your payment arrived, but the invoice is not updated yet. You can close this page. If the invoice is still unpaid in a few minutes, contact us with your invoice number.'),
             'partial' => $t('Amount was short'),
             'partial_detail' => $t('Received :received BSV of :total BSV. Send :due BSV more to the same address.'),
             'partial_unknown' => $t('Amount was short'),
             'partial_unknown_detail' => $t('Received :received BSV. The amount still due will show when the exchange rate is available.'),
+            'closed_short' => $t('Price expired'),
+            'closed_short_detail' => $t('Your previous crypto payment was below the required amount and did not settle this invoice. Contact the merchant regarding the earlier payment.'),
+            'closed_late' => $t('Price expired'),
+            'closed_late_detail' => $t('An invoice is only valid for :minutes minutes. Return to :store if you would like to resubmit a payment.', [':minutes' => $minutes, ':store' => $store]),
             'paid' => $t('Payment confirmed'),
             'paid_detail' => $t('Your invoice has been paid. Taking you to your invoice.'),
             'closed_paid' => $t('Invoice paid'),
             'closed_paid_detail' => $t('This invoice is already paid.'),
             'closed_other' => $t('Invoice can no longer be paid'),
             'closed_other_detail' => $t('This invoice can no longer be paid.'),
-            'not_ready_chain' => $t('Preparing your payment'),
-            'not_ready_chain_detail' => $t('The payment details are not ready yet. Please try again in a minute.'),
-            'not_ready_rate' => $t('Preparing your payment'),
-            'not_ready_rate_detail' => $t('The exchange rate is not available right now. Please try again in a few minutes.'),
+            'not_ready_chain' => $t('Crypto payment is not available right now. Please try again in a minute or choose another payment method.'),
+            'not_ready_rate' => $t('Crypto payment is not available right now. Please try again in a minute or choose another payment method.'),
+            'zero_total' => $t('This invoice is not awaiting payment.'),
+            'unavailable' => $t('Bitcoin SV (BSV) payments are not available right now. Please choose another payment method.'),
             'address_label' => $t('BSV address'),
-            'note_confirm' => $t('The invoice is marked paid after 1 confirmation.'),
-            'note_zero' => $t('The invoice is marked paid as soon as the payment is seen on the network.'),
+            'note_confirm' => $t('The invoice is marked paid after :confirmations.', $vars),
+            'note_zero' => $t('The invoice is marked paid as soon as it is seen on the network.'),
         ];
+    }
+
+    /** The name of the shop, from FOSSBilling's company settings. */
+    private function companyName(): string
+    {
+        try {
+            $company = $this->di['mod_service']('System')->getCompany();
+            $name = trim((string) ($company['name'] ?? ''));
+        } catch (\Throwable $e) {
+            $name = '';
+        }
+
+        return $name !== '' ? $name : 'the store';
+    }
+
+    /** The first 10 and the last 6 characters of a transaction id, with an ellipsis between. */
+    private static function shortTxid(string $txid): string
+    {
+        return strlen($txid) > 20 ? substr($txid, 0, 10) . "…" . substr($txid, -6) : $txid;
     }
 
     private static function fillLabel(string $text, array $view): string
@@ -1009,13 +921,13 @@ HTML;
         return $dir . '/api/guest/bitcoinsv/payment_status';
     }
 
-    private function renderCard(array $view, ?array $row): string
+    private function renderCard(array $view, ?array $row, string $invoiceNumber): string
     {
         $labels = $this->labels();
         $state = (string) $view['state'];
         $msg = (string) $view['msg'];
         $classMap = [
-            'waiting' => 'alert-secondary', 'seen' => 'alert-secondary', 'not_ready' => 'alert-secondary',
+            'waiting' => 'alert-secondary', 'seen' => 'alert-secondary', 'not_ready' => 'alert-secondary', 'unavailable' => 'alert-secondary',
             'expired' => 'alert-warning', 'partial' => 'alert-warning', 'paid' => 'alert-success', 'closed' => 'alert-info',
         ];
         $statusClass = $classMap[$state] ?? 'alert-secondary';
@@ -1038,6 +950,9 @@ HTML;
 
         $h = '<div id="bsv-pay" class="card"><div class="card-body">';
         $h .= '<h3 class="h5">' . self::e(self::t('Pay with Bitcoin SV (BSV)')) . '</h3>';
+        $h .= '<div class="small text-muted mb-2" id="bsv-pay-invoice">' . self::e($labels['invoice_label'] . $invoiceNumber) . '</div>';
+        $h .= '<div id="bsv-pay-banner" class="alert alert-warning small"' . (empty($view['dropped']) ? ' hidden style="display:none"' : '') . '>'
+            . self::e($labels['dropped_banner']) . '</div>';
         $h .= '<div id="bsv-pay-details"' . ($showDetails ? '' : ' hidden style="display:none"') . '>';
         $h .= '<div class="mb-2"><span class="text-muted">' . self::e(self::t('Amount')) . '</span> <span id="bsv-pay-fiat">'
             . self::e(trim((string) $view['fiat_total'] . ' ' . (string) $view['currency'])) . '</span></div>';
@@ -1061,8 +976,6 @@ HTML;
         }
         $h .= '<div id="bsv-pay-qr" style="background:#fff;display:inline-block;padding:8px;line-height:0"'
             . ($qrSvg === '' ? ' hidden' : '') . '>' . $qrSvg . '</div>';
-        $h .= '<p id="bsv-pay-warning" class="alert alert-warning mt-2 mb-2">'
-            . self::e(self::t('Send only Bitcoin SV (BSV) to this address. Do not send BTC or BCH.')) . '</p>';
         $h .= '<a id="bsv-pay-wallet" class="btn btn-primary" href="' . self::e($view['uri'] ?? '') . '"'
             . ($view['uri'] === null ? ' hidden style="display:none"' : '') . '>' . self::e(self::t('Open in wallet')) . '</a>';
         $h .= '<div class="small text-muted mt-2" id="bsv-pay-note">' . self::e($this->minConfirmations === 0 ? $labels['note_zero'] : $labels['note_confirm']) . '</div>';
@@ -1070,13 +983,12 @@ HTML;
         $h .= '<div id="bsv-pay-status" class="alert ' . $statusClass . ' mt-3 mb-2" role="status" aria-live="polite">'
             . self::e(self::fillLabel((string) ($labels[$msg] ?? ''), $view)) . '</div>';
         $detail = self::fillLabel((string) ($labels[$msg . '_detail'] ?? ''), $view);
-        if (!empty($view['delayed'])) {
-            $detail = trim($detail . ' ' . $labels['delayed']);
-        }
         $h .= '<div id="bsv-pay-detail" class="small text-muted">' . self::e($detail) . '</div>';
+        $txn = self::shortTxid((string) ($view['txid'] ?? ''));
+        $h .= '<div id="bsv-pay-txn" class="small text-muted mt-1"' . ($txn === '' ? ' hidden style="display:none"' : ' style="overflow-wrap:anywhere"') . '>'
+            . self::e($labels['txn_label']) . ': <span id="bsv-pay-txid" class="font-monospace">' . self::e($txn) . '</span></div>';
+        $h .= '<div id="bsv-pay-conn" class="small text-muted mt-1" hidden style="display:none"></div>';
         $h .= '<div class="mt-2">';
-        $h .= '<button id="bsv-pay-check" type="button" class="btn btn-outline-secondary btn-sm"'
-            . ($row === null ? ' hidden style="display:none"' : '') . '>' . self::e($labels['check_again']) . '</button> ';
         $h .= '<button id="bsv-pay-requote" type="button" class="btn btn-outline-primary btn-sm"'
             . (!empty($view['can_requote']) ? '' : ' hidden style="display:none"') . '>' . self::e($labels['new_price']) . '</button> ';
         $h .= '<a id="bsv-pay-continue" class="btn btn-success btn-sm" href="' . self::e($next) . '"'
@@ -1099,7 +1011,7 @@ HTML;
   if (!root || !dataEl) { return; }
   var data = JSON.parse(dataEl.textContent);
   var L = data.labels || {};
-  var view = data, replyAt = Date.now(), startedAt = Date.now(), lastPoll = 0;
+  var view = data, replyAt = Date.now(), startedAt = Date.now();
   var failures = 0, timer = null, stopped = false, qrKey = data.qr ? data.qr.b : '', paidTimer = null, finalSince = 0;
   function $(id) { return document.getElementById(id); }
   function show(el, on) { if (el) { el.hidden = !on; el.style.display = on ? '' : 'none'; } }
@@ -1135,6 +1047,7 @@ HTML;
     box.textContent = ''; box.appendChild(svg); qrKey = qr.b; show(box, true);
   }
   function setNote(text) { var el = $('bsv-pay-detail'); if (el) { el.textContent = text; } }
+  function setConn(text) { var el = $('bsv-pay-conn'); if (el) { el.textContent = text; show(el, text !== ''); } }
   function render(v) {
     view = v; replyAt = Date.now();
     var st = $('bsv-pay-status');
@@ -1146,9 +1059,15 @@ HTML;
     } else { finalSince = 0; }
     st.textContent = fill(L[msg], v);
     var detail = fill(L[msg + '_detail'], v);
-    if (v.delayed) { detail = (detail + ' ' + L.delayed).trim(); }
-    if (v.msg === 'partial' || v.msg === 'partial_unknown' || v.msg === 'closed_other') { detail = (detail + ' ' + L.help).trim(); }
     setNote(detail);
+    setConn('');
+    show($('bsv-pay-banner'), !!v.dropped);
+    var txn = $('bsv-pay-txn');
+    if (txn) {
+      var id = String(v.txid || '');
+      $('bsv-pay-txid').textContent = id.length > 20 ? id.slice(0, 10) + '\u2026' + id.slice(-6) : id;
+      show(txn, id !== '');
+    }
     var showDetails = !!v.address && (v.state === 'waiting' || v.state === 'partial');
     show($('bsv-pay-details'), showDetails);
     show($('bsv-pay-amount-row'), v.due_bsv !== null && v.due_bsv !== undefined);
@@ -1182,14 +1101,13 @@ HTML;
   function schedule(sec) {
     clearTimeout(timer);
     if (!sec || sec <= 0) { return; }
-    if (Date.now() - startedAt > 3600000) { stop(L.stopped); return; }
+    if (Date.now() - startedAt > 86400000) { stop(L.stopped); return; }
     timer = setTimeout(function () { poll(''); }, (sec + Math.random() * 2) * 1000);
   }
   function failure() {
     failures++;
-    if (failures >= 5) { stop(L.stopped); return; }
-    setNote(L.offline);
-    schedule([30, 60, 120, 120, 120][failures - 1]);
+    if (failures >= 3) { setConn(L.offline); }
+    schedule(30);
   }
   var waitingForTab = false;
   function poll(action) {
@@ -1197,13 +1115,13 @@ HTML;
     if (stopped && !action) { return; }
     clearTimeout(timer);
     if (document.hidden && !action) { waitingForTab = true; return; }
-    waitingForTab = false; lastPoll = Date.now();
+    waitingForTab = false;
     var body = { gateway_id: data.poll_body.gateway_id, invoice_id: data.poll_body.invoice_id, token: data.poll_body.token, action: action || '' };
     fetch(data.poll, { method: 'POST', credentials: 'omit', cache: 'no-store', headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
       .then(function (r) { if (!r.ok) { throw new Error('http'); } return r.json(); })
       .then(function (j) {
         var res = j && j.result;
-        if (res && res.stale) { stop(L.stale); }
+        if (res && res.stale) { stop(L.stale); setConn(''); }
         else if (res && res.v) { failures = 0; stopped = false; render(res); schedule(res.retry_in); }
         else { throw new Error('reply'); }
       })
@@ -1219,8 +1137,6 @@ HTML;
       else { input.select(); try { document.execCommand('copy'); done(); } catch (e) {} }
     });
   });
-  var check = $('bsv-pay-check');
-  if (check) { check.addEventListener('click', function () { if (Date.now() - lastPoll >= 5000) { poll('check'); } }); }
   var requote = $('bsv-pay-requote');
   if (requote) { requote.addEventListener('click', function () { poll('requote'); }); }
   render(data);
@@ -1259,9 +1175,11 @@ JS;
             }
 
             $max = $store->maxIndex($fp);
-            $index = $max === null ? $this->startIndex : max($this->startIndex, $max + 1);
-            if ($index > self::MAX_INDEX) {
-                throw new Payment_Exception('The address range of this xpub is used up. Use a new xpub.', null, self::CODE_CONFIG);
+            try {
+                $index = $this->firstUnusedIndex($fp, $max === null ? 0 : $max + 1);
+            } catch (Payment_Adapter_Bitcoinsv_TemporaryError) {
+                // The history of the next address cannot be read. No address is shown and the page waits.
+                return null;
             }
 
             $address = self::deriveAddressFromXpub($this->xpub(), 0, $index, $this->network() === 'test');
@@ -1287,20 +1205,57 @@ JS;
                 throw $e;
             }
 
-            $lastPaid = $store->maxPaidIndex($fp);
-            $reference = $lastPaid ?? ($this->startIndex - 1);
-            if ($index - $reference > self::GAP_WARN) {
-                $this->log(
-                    'warning',
-                    'Bitcoin SV (BSV) address index %s is more than 20 past the last paid address. A wallet that watches 20 unused addresses may not show payments to it.',
-                    (string) $index
-                );
-            }
-
             return $store->findInvoiceRowById($id);
         } finally {
             $store->unlock($lockName);
         }
+    }
+
+    /**
+     * The first index from $start on whose address has no transaction at all. Used addresses are
+     * skipped and never shown. At most 30 addresses are read in one call of this method, and the
+     * place reached is kept, so a wallet with many used addresses is passed over a few calls.
+     *
+     * @throws Payment_Adapter_Bitcoinsv_TemporaryError when a history cannot be read in full
+     */
+    private function firstUnusedIndex(string $fp, int $start): int
+    {
+        $api = $this->api();
+        $progressKey = 'bsv_gateway.next.' . $this->network() . '.' . $fp;
+        $saved = $api->cacheGet($progressKey);
+        if (is_numeric($saved) && (int) $saved > $start) {
+            $start = (int) $saved;
+        }
+        $testnet = $this->network() === 'test';
+        $index = $start;
+        for ($chunk = 0; $chunk < 3; $chunk++) {
+            $addresses = [];
+            for ($i = 0; $i < 10 && $index + $i <= self::MAX_INDEX; $i++) {
+                $addresses[$index + $i] = self::deriveAddressFromXpub($this->xpub(), 0, $index + $i, $testnet);
+            }
+            if ($addresses === []) {
+                break;
+            }
+            $hist = $api->historyAll(array_values($addresses));
+            foreach ($addresses as $at => $address) {
+                $h = $hist[$address] ?? null;
+                if ($h === null || empty($h['ok']) || !($h['complete'] ?? true)) {
+                    throw new Payment_Adapter_Bitcoinsv_TemporaryError('The chain data provider returned no complete history for the address.');
+                }
+                if ($h['unconfirmed'] === [] && $h['confirmed'] === []) {
+                    $this->scanned[$address] = $h;
+
+                    return $at;
+                }
+                $index = $at + 1;
+            }
+            $api->cachePut($progressKey, $index, 30 * 86400);
+        }
+        if ($index > self::MAX_INDEX) {
+            throw new Payment_Exception('The address range of this xpub is used up. Use a new xpub.', null, self::CODE_CONFIG);
+        }
+
+        throw new Payment_Adapter_Bitcoinsv_TemporaryError('Many addresses of this xpub are already used. The search goes on at the next try.');
     }
 
     /**
@@ -1313,7 +1268,9 @@ JS;
     {
         $api = $this->apiFor((string) $row['network']);
         $address = (string) $row['address'];
-        $hist = $api->historyAll([$address])[$address] ?? null;
+        $hist = $this->scanned[$address] ?? null;
+        unset($this->scanned[$address]);
+        $hist ??= $api->historyAll([$address])[$address] ?? null;
         if ($hist === null || empty($hist['ok']) || !($hist['complete'] ?? true)) {
             // A provider that cannot see the mempool cannot set the baseline.
             throw new Payment_Adapter_Bitcoinsv_TemporaryError('The chain data provider returned no complete history for the address.');
@@ -1344,7 +1301,7 @@ JS;
 
         $need = $row['quote_sats'] === null;
         if (!$need && $allowRequote && count($store->listOutputs((int) $row['id'])) === 0) {
-            $settled = (int) $row['quote_at'] + self::QUOTE_TTL + self::LATE_SLACK;
+            $settled = (int) $row['quote_at'] + self::QUOTE_TTL;
             $need = ($now > $settled && (int) ($row['last_check_ok_at'] ?? 0) > $settled)
                 || $currency !== (string) $row['quote_currency']
                 || abs((float) $row['quote_fiat'] - $total) >= 0.005;
@@ -1360,12 +1317,13 @@ JS;
         $rate = $quoted['rate'];
 
         $store->updateInvoiceRow((int) $row['id'], [
-            'quote_sats' => max(self::MIN_QUOTE_SATS, (int) round($total / $rate * self::SATOSHIS_PER_BSV)),
+            'quote_sats' => max(1, (int) ceil($total / $rate * self::SATOSHIS_PER_BSV - 1e-6)),
             'quote_fiat' => number_format(round($total, 2), 2, '.', ''),
             'quote_currency' => $currency,
             'quote_rate' => rtrim(rtrim(number_format($rate, 10, '.', ''), '0'), '.'),
             'quote_source' => $quoted['source'],
             'quote_at' => $now,
+            'dropped_at' => null,
         ]);
 
         return $store->findInvoiceRowById((int) $row['id']);
@@ -1405,7 +1363,6 @@ JS;
         return match ($mode) {
             'page' => $errors === 0 ? $now - $last >= self::PAGE_RECHECK_MIN_AGE : $due,
             'poll' => $due,
-            'action' => $now - $last >= self::ACTION_RECHECK_MIN_AGE && ($errors === 0 || $due),
             'requote' => $now - $last >= self::ACTION_RECHECK_MIN_AGE && ($errors === 0 || $due),
             default => true,
         };
@@ -1430,7 +1387,7 @@ JS;
             return $this->viewFromStored($row, $invoice);
         }
         if ($state === 'review') {
-            if ($mode === 'admin' && $payable) {
+            if ($mode === 'admin' && $payable && empty($row['outcome'])) {
                 $store->updateInvoiceRow((int) $row['id'], ['state' => 'open']);
                 $row = $store->findInvoiceRowById((int) $row['id']);
             } else {
@@ -1605,9 +1562,10 @@ JS;
                 continue;
             } elseif ((int) $o['present'] === 1 && $now - (int) $o['missing_since'] >= self::MISSING_AFTER) {
                 if ((string) $row['state'] !== 'paid' && (int) $row['credited'] !== 1) {
-                    // A payment that did not settle an invoice stops counting, as before 1.0.4.
+                    // A payment that did not settle an invoice stops counting.
                     $store->updateOutput((int) $o['id'], ['present' => 0]);
                     $anyGone = true;
+                    $this->outputDropped($row, $o);
                     continue;
                 }
                 // The provider that answered no longer lists a payment that settled an invoice. The providers are
@@ -1670,11 +1628,14 @@ JS;
 
     /**
      * A recorded output is no longer on the chain. A payment that was already credited is flagged invalid
-     * for the merchant. Rows that are not paid yet only stop counting the output, as before.
+     * for the merchant. Rows that are not paid yet only stop counting the output.
      */
     private function outputGone(array $row, string $txid): void
     {
         if ((string) $row['state'] !== 'paid' && (int) $row['credited'] !== 1) {
+            return;
+        }
+        if ($this->strayWaitingDropped($row, $txid)) {
             return;
         }
         try {
@@ -1690,10 +1651,98 @@ JS;
             $this->log('error', 'Bitcoin SV (BSV) payment for invoice #%s is invalid: transaction %s is no longer on the chain.', (string) $row['invoice_id'], $txid);
             $this->addTransactionNote($row, $message);
             $this->addInvoiceNote($row, $message);
-            $this->alertAdmin('Bitcoin SV (BSV) payment invalid', $message, $row);
+            $this->writeInvalidRow($row, $txid);
         } catch (\Throwable $e) {
             $this->log('warning', 'Could not record the invalid BSV payment: %s', $e->getMessage());
         }
+    }
+
+    /** Money that came in after the invoice was paid and was not credited yet: it is marked dropped, the invoice is fine. */
+    private function strayWaitingDropped(array $row, string $txid): bool
+    {
+        $found = false;
+        foreach ($this->store()->listOutputs((int) $row['id']) as $o) {
+            if ((string) $o['txid'] !== $txid) {
+                continue;
+            }
+            $tx = $this->findTransaction($txid . ':' . $o['vout']);
+            if ($tx === null || (string) $tx->status !== 'received' || (int) $tx->id === (int) ($row['fb_transaction_id'] ?? 0)) {
+                return false;
+            }
+            $found = true;
+        }
+        if (!$found) {
+            return false;
+        }
+        try {
+            foreach ($this->store()->listOutputs((int) $row['id']) as $o) {
+                if ((string) $o['txid'] === $txid) {
+                    $tx = $this->findTransaction($txid . ':' . $o['vout']);
+                    $tx->status = 'error';
+                    $tx->txn_status = 'dropped';
+                    $tx->error = 'Bitcoin SV (BSV) transaction ' . $txid . ' was reverted or dropped.';
+                    $tx->updated_at = date('Y-m-d H:i:s');
+                    $this->di['db']->store($tx);
+                }
+            }
+        } catch (\Throwable $e) {
+            $this->log('warning', 'Could not record the dropped BSV payment: %s', $e->getMessage());
+        }
+
+        return true;
+    }
+
+    /** The reference of the separate Error transaction that stands for an invalid payment. */
+    private static function invalidRef(string $txid): string
+    {
+        return $txid . ':invalid';
+    }
+
+    private function findTransaction(string $ref): ?object
+    {
+        $found = $this->di['db']->findOne('Transaction', 'txn_id = :ref AND gateway_id = :gw', [':ref' => $ref, ':gw' => $this->gatewayId()]);
+
+        return $found ?: null;
+    }
+
+    /** A new FOSSBilling transaction of this gateway for the invoice of the row. */
+    private function newTransaction(array $row, string $ref, string $note): object
+    {
+        $gateway = $this->gatewayId();
+        $invoiceId = (int) $row['invoice_id'];
+        $id = (int) $this->di['mod_service']('Invoice', 'Transaction')->create([
+            'invoice_id' => $invoiceId,
+            'gateway_id' => $gateway,
+            'txn_id' => $ref,
+            'source' => 'bsv-gateway',
+            'skip_validation' => true,
+            'get' => ['gateway_id' => $gateway, 'invoice_id' => $invoiceId, 'bsv_output' => $ref],
+            'note' => $note,
+        ]);
+        $tx = $this->di['db']->getExistingModelById('Transaction', $id);
+        $tx->type = class_exists('Payment_Transaction') ? Payment_Transaction::TXTYPE_PAYMENT : 'payment';
+
+        return $tx;
+    }
+
+    /** An Error transaction of its own, amount 0, for a payment that paid the invoice and left the chain. */
+    private function writeInvalidRow(array $row, string $txid): void
+    {
+        $ref = self::invalidRef($txid);
+        if ($this->findTransaction($ref) !== null) {
+            return;
+        }
+        $invoice = $this->di['db']->load('Invoice', (int) $row['invoice_id']);
+        $number = $invoice ? $this->invoiceNumber($invoice) : (string) $row['invoice_id'];
+        $text = 'Money that paid invoice #' . $number . ' left the chain (Bitcoin SV (BSV) transaction ' . $txid . '). Do not deliver until it is back on the chain.';
+        $tx = $this->newTransaction($row, $ref, $text);
+        $tx->currency = (string) ($row['quote_currency'] ?? '');
+        $tx->txn_status = 'invalid';
+        $tx->status = 'error';
+        $tx->error = $text;
+        $tx->amount = '0.00';
+        $tx->updated_at = date('Y-m-d H:i:s');
+        $this->di['db']->store($tx);
     }
 
     /**
@@ -1706,6 +1755,11 @@ JS;
             $this->store()->updateInvoiceRow((int) $row['id'], ['invalid_at' => null, 'invalid_txid' => null]);
             $this->log('info', 'Bitcoin SV (BSV) payment for invoice #%s is on the chain again (transaction %s). The invalid flag is cleared.', (string) $row['invoice_id'], $txid);
             $this->addTransactionNote($row, 'Payment valid again: transaction ' . $txid . ' is back on the chain.', self::invalidMessage($txid));
+            $this->addInvoiceNote($row, 'Payment valid again: transaction ' . $txid . ' is back on the chain.');
+            $error = $this->findTransaction(self::invalidRef($txid));
+            if ($error !== null) {
+                $this->di['db']->trash($error);
+            }
         } catch (\Throwable $e) {
             $this->log('warning', 'Could not clear the invalid BSV payment flag: %s', $e->getMessage());
         }
@@ -1713,12 +1767,62 @@ JS;
 
     private static function invalidMessage(string $txid): string
     {
-        return 'Payment invalid: transaction ' . $txid . ' is no longer on the chain. Verify it before delivering, or ask the customer to pay again.';
+        return 'Payment invalid: transaction ' . $txid . ' is no longer on the chain. Do not deliver until it is back on the chain.';
     }
 
     private static function paidOverMessage(int $sats, float $fiat, string $currency): string
     {
-        return 'Paid over: ' . $sats . ' satoshis (' . number_format($fiat, 2, '.', '') . ' ' . $currency . ') more than due. Refund the extra from your wallet if needed.';
+        return 'Paid over: ' . $sats . ' satoshis (' . number_format($fiat, 2, '.', '') . ' ' . $currency . ') more than due.';
+    }
+
+    /**
+     * A payment that was seen and then dropped out of the answers of the data services while the invoice is unpaid:
+     * its transaction becomes Error, the invoice gets a note, and the payment page shows a line about it.
+     */
+    private function outputDropped(array $row, array $o): void
+    {
+        try {
+            $store = $this->store();
+            $store->updateInvoiceRow((int) $row['id'], ['dropped_at' => $this->now()]);
+            $row = $store->findInvoiceRowById((int) $row['id']) ?? $row;
+            $txid = (string) $o['txid'];
+            $this->ensureRecordRow($row, $this->plainEv($row, [$o]), 'error', 'Bitcoin SV (BSV) transaction ' . $txid . ' was reverted or dropped.', 'dropped', null, 0.0);
+            $this->addInvoiceNote($row, sprintf(
+                'Bitcoin SV (BSV) transaction reverted or dropped: %s BSV to %s (tx %s). Invoice remains unpaid.',
+                self::bsv((int) $o['sats']),
+                (string) $row['address'],
+                $txid
+            ));
+        } catch (\Throwable $e) {
+            $this->log('warning', 'Could not record the dropped BSV payment: %s', $e->getMessage());
+        }
+    }
+
+    /**
+     * The shape the record writers take, built from stored outputs.
+     *
+     * @param list<array> $outputs
+     */
+    private function plainEv(array $row, array $outputs): array
+    {
+        return [
+            'outputs' => $outputs,
+            'eval' => ['state' => 'seen', 'received_sats' => array_sum(array_map(static fn (array $o): int => (int) $o['sats'], $outputs))],
+            'quote' => $row['quote_sats'] === null ? null : ['sats' => (int) $row['quote_sats']],
+            'currency' => (string) ($row['quote_currency'] ?? ''),
+            'total' => (float) ($row['quote_fiat'] ?? 0),
+        ];
+    }
+
+    /** What satoshis are worth in the invoice currency at the price of the row, 2 decimals. */
+    private function fiatValue(array $row, int $sats): float
+    {
+        $quoted = (int) ($row['quote_sats'] ?? 0);
+        if ($quoted <= 0 || $row['quote_fiat'] === null) {
+            return 0.0;
+        }
+
+        return round($sats / $quoted * (float) $row['quote_fiat'], 2);
     }
 
     /** The lines of the flags that are set on a row, for the end of the transaction note. */
@@ -1764,40 +1868,6 @@ JS;
         $invoice = $this->di['db']->load('Invoice', (int) $row['invoice_id']);
         if ($invoice) {
             $this->di['mod_service']('Invoice')->addNote($invoice, $text);
-        }
-    }
-
-    /**
-     * Tells the staff. FOSSBilling has no staff alert for gateways, so this uses what it offers: a message in the
-     * admin notifications and an email to every active staff member through the Email service. A failure is only logged.
-     */
-    private function alertAdmin(string $subject, string $message, array $row): void
-    {
-        $invoiceId = (string) $row['invoice_id'];
-        try {
-            $this->di['mod_service']('Notification')->create($subject . ' (invoice #' . $invoiceId . '). ' . $message);
-        } catch (\Throwable $e) {
-            $this->log('warning', 'Could not add the BSV admin notification: %s', $e->getMessage());
-        }
-        try {
-            $ids = $this->di['dbal']->fetchFirstColumn("SELECT id FROM admin WHERE status = 'active' AND (system_name IS NULL OR system_name != 'cron')");
-            $email = $this->di['mod_service']('Email');
-            $invoice = $this->di['db']->load('Invoice', (int) $row['invoice_id']);
-            foreach ($ids as $id) {
-                $sent = $email->sendTemplate([
-                    'to_admin' => (int) $id,
-                    'code' => 'mod_bitcoinsv_payment_alert',
-                    'alert_subject' => $subject,
-                    'alert_message' => $message,
-                    'invoice_id' => $invoiceId,
-                    'invoice_number' => $invoice ? $this->invoiceNumber($invoice) : $invoiceId,
-                ]);
-                if ($sent === false) {
-                    $this->log('warning', 'The staff email for invoice #%s was not sent (the template may be disabled).', $invoiceId);
-                }
-            }
-        } catch (\Throwable $e) {
-            $this->log('warning', 'Could not email the staff about invoice #%s: %s', $invoiceId, $e->getMessage());
         }
     }
 
@@ -1927,9 +1997,9 @@ JS;
 
     /**
      * True when the transaction signals a lock time: nLockTime is not 0 and at least one input
-     * sequence is below 0xFFFFFFFF. BTCPay Server waits for 1 confirmation when a 0 confirmation
-     * payment signals RBF. If the provider's answer does not carry the lock time, or carries a lock
-     * time but not the sequence of an input, the transaction counts as one that signals a lock time.
+     * sequence is below 0xFFFFFFFF. A 0 confirmation payment that signals a lock time waits for 1
+     * confirmation. If the provider's answer does not carry the lock time, or carries a lock time
+     * but not the sequence of an input, the transaction counts as one that signals a lock time.
      */
     private static function signalsLockTime(array $tx): bool
     {
@@ -1968,20 +2038,20 @@ JS;
         $currency = strtoupper((string) $invoice->currency);
         $allOutputs = $this->store()->listOutputs((int) $row['id']);
         $outputs = array_values(array_filter($allOutputs, static fn (array $o): bool => (int) $o['present'] === 1));
-        $missingRecent = false;
-        foreach ($allOutputs as $o) {
-            if ((int) $o['present'] === 0 && $now - (int) $o['last_seen_at'] < 900) {
-                $missingRecent = true;
-            }
-        }
         $quote = $row['quote_sats'] === null ? null : [
             'sats' => (int) $row['quote_sats'],
             'fiat' => (float) $row['quote_fiat'],
             'currency' => (string) $row['quote_currency'],
             'at' => (int) $row['quote_at'],
         ];
-        $live = $outputs !== [] ? $this->api()->rateQuote($currency) : null;
-        $rate = $live['rate'] ?? null;
+        $tip = null;
+        if ($this->minConfirmations >= 2 && $outputs !== []) {
+            try {
+                $tip = $this->apiFor((string) $row['network'])->tipHeight();
+            } catch (Payment_Adapter_Bitcoinsv_TemporaryError) {
+                // Without the chain height no payment has enough confirmations yet.
+            }
+        }
         $eval = Payment_Adapter_Bitcoinsv_Rules::evaluate(
             $quote,
             $total,
@@ -1991,41 +2061,19 @@ JS;
                 'vout' => (int) $o['vout'],
                 'sats' => (int) $o['sats'],
                 'first_seen_at' => (int) $o['first_seen_at'],
-                'prev_check_at' => $o['prev_check_at'] === null ? null : (int) $o['prev_check_at'],
                 'height' => $o['height'] === null ? null : (int) $o['height'],
-                'block_time' => $o['block_time'] === null ? null : (int) $o['block_time'],
                 'lock' => (int) ($o['lock_signal'] ?? 1) === 1,
             ], $outputs),
             $this->minConfirmations,
             $this->tolerancePct,
-            $rate,
-            $now
+            $now,
+            $tip
         );
 
         return [
             'eval' => $eval, 'outputs' => $outputs, 'total' => $total, 'currency' => $currency, 'quote' => $quote,
-            'missing_recent' => $missingRecent, 'any_outputs' => $allOutputs !== [],
-            'live_source' => $live['source'] ?? null,
+            'any_outputs' => $allOutputs !== [],
         ];
-    }
-
-    /**
-     * True when every payment arrived more than a day after the amount expired.
-     * Such money is more likely a transfer by the merchant than a payment for this invoice.
-     */
-    private function isLongLate(array $row, array $ev): bool
-    {
-        if ($ev['quote'] === null || $ev['outputs'] === []) {
-            return false;
-        }
-        $limit = (int) $row['quote_at'] + self::QUOTE_TTL + self::LONG_LATE;
-        foreach ($ev['outputs'] as $o) {
-            if ((int) $o['first_seen_at'] <= $limit) {
-                return false;
-            }
-        }
-
-        return true;
     }
 
     private function evaluateAndSettle(array $row, object $invoice, array $flags): array
@@ -2057,15 +2105,8 @@ JS;
         $store->updateInvoiceRow((int) $row['id'], $fields);
         $row = $store->findInvoiceRowById((int) $row['id']);
 
-        if (!empty($eval['paid']) && $row['state'] === 'open' && $this->isLongLate($row, $ev)) {
-            $store->updateInvoiceRow((int) $row['id'], ['state' => 'review']);
-            $row = $store->findInvoiceRowById((int) $row['id']);
-            try {
-                $this->ensureRecordRow($row, $ev, 'error', 'Bitcoin SV (BSV) received long after the price expired. Check it by hand.');
-            } catch (\Throwable $e) {
-                $this->log('warning', 'Could not write the BSV payment record: %s', $e->getMessage());
-            }
-            $this->log('warning', 'Bitcoin SV (BSV) payment for invoice #%s arrived long after the price expired and was not settled.', (string) $row['invoice_id']);
+        if (in_array($eval['state'], ['short', 'late'], true) && $row['state'] === 'open') {
+            $row = $this->finishUnsettled($row, $ev, $invoice, (string) $eval['state']);
 
             return $this->viewFromStored($row, $invoice, ['_history_ok' => false]);
         }
@@ -2087,7 +2128,7 @@ JS;
         $row = $store->findInvoiceRowById((int) $row['id']);
 
         return $this->buildView($row, $ev, [
-            'delayed' => !empty($flags['delayed']) || ($eval['needs_rate'] && $ev['outputs'] !== []),
+            'delayed' => !empty($flags['delayed']),
             '_history_ok' => !empty($flags['history_ok']),
         ]);
     }
@@ -2105,6 +2146,13 @@ JS;
                 $view = $this->plainView('paid', 'paid');
                 $view['received_bsv'] = self::bsv((int) $row['received_sats']);
             }
+            // outcome: "short" (the price ran out with the amount only partly paid) or "late" (a full payment
+            // arrived after the price ran out). The invoice stays unpaid in both.
+            $view['outcome'] = $row['outcome'] ?? null;
+            if ($state !== 'paid' && in_array($view['outcome'], ['short', 'late'], true)) {
+                $view['msg'] = 'closed_' . $view['outcome'];
+            }
+            $view['txid'] = $this->firstTxid($row);
 
             return $view + ['_history_ok' => false];
         }
@@ -2113,6 +2161,14 @@ JS;
         }
 
         return $this->buildView($row, $this->evaluateRow($row, $invoice), $flags + ['delayed' => (int) $row['check_errors'] > 0]);
+    }
+
+    /** The transaction id of the first payment recorded for the row, or null. */
+    private function firstTxid(array $row): ?string
+    {
+        $present = $this->presentOutputs((int) $row['id']);
+
+        return $present === [] ? null : (string) $present[0]['txid'];
     }
 
     private function notReadyView(array $row, string $msg): array
@@ -2139,6 +2195,18 @@ JS;
         if ($ev['quote'] === null) {
             return $this->notReadyView($row, 'not_ready_rate');
         }
+        if ($state === 'partial' && $eval['deadline'] !== null && $now > (int) $eval['deadline']) {
+            // The price ran out: payments first seen within the slack still count, but nothing invites a top-up.
+            $state = 'short';
+        }
+        if (in_array($state, ['short', 'late'], true)) {
+            // The row is finished by evaluateAndSettle(). Until then the page shows no address.
+            $view = $this->plainView('closed', 'closed_' . $state);
+            $view['outcome'] = $state;
+            $view['txid'] = $this->firstTxid($row);
+
+            return $view + ['_history_ok' => false];
+        }
         if ($state === 'waiting' && !$hasOutputs && empty($eval['quote_valid'])) {
             $state = 'expired';
         }
@@ -2149,12 +2217,6 @@ JS;
             $finalizing = true;
         }
         $hidePrompt = false;
-        if (in_array($state, ['waiting', 'expired'], true) && !empty($ev['missing_recent'])) {
-            // A payment dropped out of the last answers. Do not ask the customer to pay again yet.
-            $state = 'seen';
-            $hidePrompt = true;
-            $flags['delayed'] = true;
-        }
 
         $showAddress = in_array($state, ['waiting', 'partial', 'seen'], true);
         $due = $eval['due_sats'];
@@ -2168,13 +2230,13 @@ JS;
             $qr = Payment_Adapter_Bitcoinsv_Qr::bits($uri);
         }
 
-        $cronFresh = $this->cronFresh();
-        // Same rule as requoteDue(): no new price while any output is recorded, present or not.
+        // Same rule as requoteDue(): no new price while any output is recorded, present or not. The button comes
+        // with the first successful check after the price ran out.
         $canRequote = $state === 'expired' && !$hasOutputs && empty($ev['any_outputs']) && $ev['quote'] !== null
-            && $now > (int) $row['quote_at'] + self::QUOTE_TTL + self::LATE_SLACK
-            && (int) ($row['last_check_ok_at'] ?? 0) > (int) $row['quote_at'] + self::QUOTE_TTL + self::LATE_SLACK;
+            && $now > (int) $row['quote_at'] + self::QUOTE_TTL
+            && (int) ($row['last_check_ok_at'] ?? 0) > (int) $row['quote_at'] + self::QUOTE_TTL;
         $msg = match ($state) {
-            'seen' => $finalizing ? $this->finalizingMessage($cronFresh) : ($this->minConfirmations === 0 ? 'seen_zero' : ($cronFresh ? 'seen_cron' : 'seen_open')),
+            'seen' => $finalizing ? ($this->minConfirmations === 0 ? 'finalizing_zero' : 'finalizing') : ($this->minConfirmations === 0 ? 'seen_zero' : 'seen'),
             'partial' => $due === null ? 'partial_unknown' : 'partial',
             default => $state,
         };
@@ -2204,7 +2266,7 @@ JS;
             'currency' => $ev['currency'],
             'fiat_total' => number_format($ev['total'], 2, '.', ''),
             'rate' => $showAddress && !$hidePrompt && $row['quote_rate'] !== null ? number_format((float) $row['quote_rate'], 8, '.', '') : null,
-            'powered_by' => $showAddress && !$hidePrompt && (($row['quote_source'] ?? null) === 'coingecko' || ($ev['live_source'] ?? null) === 'coingecko') ? 'coingecko' : null,
+            'powered_by' => $showAddress && !$hidePrompt && ($row['quote_source'] ?? null) === 'coingecko' ? 'coingecko' : null,
             'quote_bsv' => $showAddress && !$hidePrompt ? self::bsv($ev['quote']['sats']) : null,
             'received_bsv' => self::bsv((int) $eval['received_sats']),
             'due_bsv' => $showAddress && !$hidePrompt ? self::bsv($due) : null,
@@ -2214,21 +2276,10 @@ JS;
             'msg' => $msg,
             'retry_in' => $retry,
             'can_requote' => $canRequote,
+            'dropped' => !empty($row['dropped_at']) && !$hasOutputs,
+            'txid' => $this->firstTxid($row),
             '_history_ok' => !empty($flags['_history_ok']),
         ];
-    }
-
-    /**
-     * The payment counts as paid, the invoice is not marked paid yet. The page script switches to
-     * finalizing_late after it has shown a finalizing message for 3 minutes.
-     */
-    private function finalizingMessage(bool $cronFresh): string
-    {
-        if ($this->minConfirmations === 0) {
-            return 'finalizing_zero';
-        }
-
-        return $cronFresh ? 'finalizing_cron' : 'finalizing_open';
     }
 
     private function recordNote(array $row, array $ev): string
@@ -2250,9 +2301,11 @@ JS;
     }
 
     /**
-     * Creates or updates the single FOSSBilling transaction of this invoice row.
+     * Creates or updates the single FOSSBilling transaction of this invoice row. A transaction that is
+     * Processed is never changed again. Only a Processed one carries the invoice total as its amount, and an Error
+     * one the value that came in ($amount).
      */
-    private function ensureRecordRow(array $row, array $ev, string $status, ?string $error, ?string $txnStatus = null): int
+    private function ensureRecordRow(array $row, array $ev, string $status, ?string $error, ?string $txnStatus = null, ?string $note = null, ?float $amount = null): int
     {
         $store = $this->store();
         $db = $this->di['db'];
@@ -2268,21 +2321,14 @@ JS;
                 throw new Payment_Exception('No payment output is recorded for this invoice.', null, self::CODE_CONFIG);
             }
             $ref = $first['txid'] . ':' . $first['vout'];
-            $gateway = $this->gatewayId();
-            $invoiceId = (int) $row['invoice_id'];
-            $recordId = (int) $this->di['mod_service']('Invoice', 'Transaction')->create([
-                'invoice_id' => $invoiceId,
-                'gateway_id' => $gateway,
-                'txn_id' => $ref,
-                'source' => 'bsv-gateway',
-                'skip_validation' => true,
-                'get' => ['gateway_id' => $gateway, 'invoice_id' => $invoiceId, 'bsv_output' => $ref],
-                'note' => $this->recordNote($row, $ev),
-            ]);
+            $recordId = (int) $this->newTransaction($row, $ref, $this->recordNote($row, $ev))->id;
             $store->updateInvoiceRow((int) $row['id'], ['fb_transaction_id' => $recordId]);
         }
 
         $tx = $db->getExistingModelById('Transaction', $recordId);
+        if ((string) $tx->status === 'processed') {
+            return $recordId;
+        }
         if ($txnStatus === null) {
             $txnStatus = match ($ev['eval']['state']) {
                 'paid' => 'confirmed',
@@ -2293,16 +2339,72 @@ JS;
         $tx->type = class_exists('Payment_Transaction') ? Payment_Transaction::TXTYPE_PAYMENT : 'payment';
         $tx->currency = $ev['currency'];
         $tx->txn_status = $txnStatus;
-        $tx->note = $this->recordNote($row, $ev);
+        $tx->note = $note ?? $this->recordNote($row, $ev);
         $tx->status = $status;
         $tx->error = $error;
         if ($status === 'processed') {
             $tx->amount = number_format($ev['total'], 2, '.', '');
+        } elseif ($amount !== null) {
+            $tx->amount = number_format($amount, 2, '.', '');
         }
         $tx->updated_at = date('Y-m-d H:i:s');
         $db->store($tx);
 
         return $recordId;
+    }
+
+    /**
+     * The price ran out and the invoice is still unpaid: the on-time payments are short ("short"), or a full
+     * payment arrived only after the price ran out ("late"). The transaction becomes Error, the invoice gets a
+     * note, and the row stops asking the customer to pay.
+     */
+    private function finishUnsettled(array $row, array $ev, object $invoice, string $kind): array
+    {
+        $store = $this->store();
+        $received = (int) ($kind === 'late' ? $ev['eval']['received_sats'] : $ev['eval']['on_time_sats']);
+        $quoted = (int) $ev['quote']['sats'];
+        $txid = (string) ($ev['outputs'][0]['txid'] ?? '');
+        if ($kind === 'late') {
+            $text = 'Paid late: full payment arrived after the price expired. The invoice stays unpaid until you take action.';
+            $invoiceNote = $text;
+        } else {
+            $text = sprintf(
+                'The payment page closed partly paid (%s BSV of %s BSV arrived in your wallet). Settle it with the client.',
+                self::bsv($received),
+                self::bsv($quoted)
+            );
+            $invoiceNote = sprintf(
+                'Bitcoin SV (BSV) underpayment: received %s BSV of %s BSV expected to %s (tx %s). Invoice remains unpaid; no client credit was added.',
+                self::bsv($received),
+                self::bsv($quoted),
+                (string) $row['address'],
+                $txid
+            );
+        }
+        $store->updateInvoiceRow((int) $row['id'], [
+            'state' => 'review',
+            'outcome' => $kind,
+            'watch_until' => $this->watchEnd($row),
+            'next_check_at' => $this->now() + self::WATCH_INTERVAL,
+        ]);
+        $row = $store->findInvoiceRowById((int) $row['id']);
+        try {
+            $amount = min($this->fiatValue($row, $received), (float) $ev['total']);
+            $this->ensureRecordRow($row, $ev, 'error', $text, $kind === 'late' ? 'late' : 'partial', null, $amount);
+            $this->addInvoiceNote($row, $invoiceNote);
+        } catch (\Throwable $e) {
+            $this->log('warning', 'Could not write the BSV payment record: %s', $e->getMessage());
+        }
+
+        return $row;
+    }
+
+    /** The end of the watch of an address: 24 hours after the price ran out, and at least a few more passes. */
+    private function watchEnd(array $row): int
+    {
+        $base = $row['quote_at'] === null ? $this->now() + self::MONITOR : (int) $row['quote_at'] + self::QUOTE_TTL + self::MONITOR;
+
+        return max($base, $this->now() + 2 * self::WATCH_INTERVAL);
     }
 
     /**
@@ -2329,7 +2431,7 @@ JS;
                 $earlier = $oldRecordId !== 0 && $oldRecordId !== $recordId ? $store->countTransactionCredits($oldRecordId) : 0;
                 if ($store->countTransactionCredits($recordId) === 0 && $earlier === 0) {
                     $client = $db->getExistingModelById('Client', $fresh->client_id);
-                    $description = 'Bitcoin SV (BSV) payment for invoice #' . $this->invoiceNumber($fresh);
+                    $description = 'Bitcoin SV (BSV) transaction ' . (string) ($ev['outputs'][0]['txid'] ?? '');
                     $this->di['mod_service']('client')->addFunds($client, $total, $description, [
                         'amount' => $total,
                         'description' => $description,
@@ -2351,7 +2453,7 @@ JS;
 
             $after = $db->load('Invoice', (int) $invoice->id);
             if ($after && (string) $after->status === 'paid') {
-                // More satoshis than the quote asked for: the invoice is paid as usual and the surplus is flagged.
+                // More satoshis than the quote asked for: the invoice is paid as usual and the surplus is noted.
                 $over = (int) ($ev['eval']['over_sats'] ?? 0);
                 $newOver = $over > 0 && (int) ($row['paid_over'] ?? 0) === 0;
                 if ($newOver) {
@@ -2362,19 +2464,42 @@ JS;
                 $store->updateInvoiceRow((int) $row['id'], [
                     'state' => 'paid',
                     'paid_at' => $this->now(),
-                    'watch_until' => $this->now() + self::WATCH_DAYS * 86400,
+                    'watch_until' => $this->watchEnd($row),
                     'next_check_at' => $this->now() + self::WATCH_INTERVAL,
                 ]);
                 $this->log('info', 'Bitcoin SV (BSV) payment settled invoice #%s', (string) $invoice->id);
+                $counted = array_flip((array) ($ev['eval']['counted'] ?? []));
                 if ($newOver) {
-                    $this->alertAdmin('Bitcoin SV (BSV) payment over the amount due', self::paidOverMessage($over, (float) $ev['eval']['over_fiat'], (string) $ev['currency']), $row);
+                    $receivedSats = 0;
+                    foreach ($ev['outputs'] as $o) {
+                        if (isset($counted[$o['txid'] . ':' . $o['vout']])) {
+                            $receivedSats += (int) $o['sats'];
+                        }
+                    }
+                    $this->addInvoiceNote($row, sprintf(
+                        'Bitcoin SV (BSV) overpayment: received %s BSV; expected %s BSV to %s (tx %s). Invoice credited for the invoice total only.',
+                        self::bsv($receivedSats),
+                        self::bsv((int) $ev['quote']['sats']),
+                        (string) $row['address'],
+                        (string) ($ev['outputs'][0]['txid'] ?? '')
+                    ));
+                    $this->log('info', 'Bitcoin SV (BSV) payment for invoice #%s was over the amount due: %s', (string) $invoice->id, self::paidOverMessage($over, (float) $ev['eval']['over_fiat'], (string) $ev['currency']));
+                }
+                // Money that arrived but was not part of the payment (late, or not confirmed enough) is the client's credit.
+                foreach ($ev['outputs'] as $o) {
+                    if (!isset($counted[$o['txid'] . ':' . $o['vout']])) {
+                        $this->recordStray($store->findInvoiceRowById((int) $row['id']) ?? $row, $o, $after);
+                    }
                 }
             } else {
+                // The money was received and credited. The invoice cannot be paid from the balance now.
                 $this->ensureRecordRow(
                     $row,
                     $ev,
-                    'error',
-                    self::t('The payment was credited to the client balance but the invoice could not be paid from it. Check the client balance and the invoice currency.')
+                    'processed',
+                    null,
+                    'confirmed',
+                    $this->recordNote($row, $ev) . "\n" . 'This payment is in the client\'s balance, which does not cover what the invoice asks for now.'
                 );
                 $store->updateInvoiceRow((int) $row['id'], ['state' => 'review']);
             }
@@ -2388,6 +2513,129 @@ JS;
         }
 
         return $store->findInvoiceRowById((int) $row['id']);
+    }
+
+    /**
+     * Money that came in after the invoice was paid or closed, as a transaction of its own (one per output).
+     * When the invoice is already paid the money is added to the client's balance with a note. For any other
+     * invoice state it is an Error transaction for the merchant to look at.
+     */
+    private function recordStray(array $row, array $o, ?object $invoice): void
+    {
+        $db = $this->di['db'];
+        $store = $this->store();
+        $ref = $o['txid'] . ':' . $o['vout'];
+        $tx = $this->findTransaction($ref);
+        if ($tx !== null && in_array((string) $tx->status, ['processed', 'error'], true)) {
+            return;
+        }
+        $txid = (string) $o['txid'];
+        $outputLine = $ref . ' ' . $o['sats'] . ' sats (' . ($o['height'] === null ? 'unconfirmed' : 'block ' . $o['height']) . ')';
+        $note = sprintf('Bitcoin SV (BSV) payment to %s. Received %s BSV. Outputs: %s', (string) $row['address'], self::bsv((int) $o['sats']), $outputLine);
+        if ($tx === null) {
+            $tx = $this->newTransaction($row, $ref, $note);
+            if ($row['fb_transaction_id'] === null) {
+                $store->updateInvoiceRow((int) $row['id'], ['fb_transaction_id' => (int) $tx->id]);
+            }
+        }
+        $status = $invoice === null ? 'deleted' : (string) $invoice->status;
+        $value = $this->fiatValue($row, (int) $o['sats']);
+        $tx->currency = (string) ($row['quote_currency'] ?? '');
+        $tx->updated_at = date('Y-m-d H:i:s');
+        $paidByGateway = (string) $row['state'] === 'paid' || (int) $row['credited'] === 1;
+        if ($status === 'paid' && $value > 0 && $invoice !== null && !$paidByGateway) {
+            // The invoice was marked paid by hand: the money is recorded, not added to the client's balance.
+            $tx->txn_status = 'confirmed';
+            $tx->status = 'processed';
+            $tx->error = null;
+            $tx->amount = number_format($value, 2, '.', '');
+            $tx->note = 'The invoice was marked paid by hand before this payment was recorded, so it was not added to the client\'s balance. Check whether the client also paid another way.' . "\n" . $note;
+        } elseif ($status === 'paid' && $value > 0 && $invoice !== null && !$this->outputSettled($row, $o)) {
+            // Not confirmed enough yet: it is looked at again on the next watch pass.
+            $tx->txn_status = 'seen';
+            $tx->status = 'received';
+            $tx->error = null;
+            $tx->note = $note;
+        } elseif ($status === 'paid' && $value > 0 && $invoice !== null) {
+            $description = 'Bitcoin SV (BSV) transaction ' . $txid;
+            if ($store->countTransactionCredits((int) $tx->id) === 0) {
+                $client = $db->getExistingModelById('Client', $invoice->client_id);
+                $this->di['mod_service']('client')->addFunds($client, $value, $description, [
+                    'amount' => $value,
+                    'description' => $description,
+                    'type' => 'transaction',
+                    'rel_id' => (string) $tx->id,
+                ]);
+            }
+            $tx->txn_status = 'confirmed';
+            $tx->status = 'processed';
+            $tx->error = null;
+            $tx->amount = number_format($value, 2, '.', '');
+            $tx->note = 'The invoice was already paid; this payment is kept as the client\'s credit. Send it back from your wallet if they ask.' . "\n" . $note;
+            $this->log('warning', 'Bitcoin SV (BSV) transaction %s arrived after invoice #%s was paid; %s %s added to the client\'s credit.', $txid, (string) $row['invoice_id'], number_format($value, 2, '.', ''), (string) ($row['quote_currency'] ?? ''));
+        } else {
+            $tx->txn_status = 'seen';
+            $tx->status = 'error';
+            $tx->error = $status === 'paid'
+                ? 'Bitcoin SV (BSV) transaction ' . $txid . ' was paid, but this invoice was already paid. Check for a double payment.'
+                : 'Bitcoin SV (BSV) transaction ' . $txid . ' was paid while the invoice is "' . $status . '". It was not marked paid; please review.';
+            $tx->amount = number_format(min($value, (float) ($row['quote_fiat'] ?? $value)), 2, '.', '');
+            $tx->note = $note;
+        }
+        $db->store($tx);
+    }
+
+    /** An output has the confirmations the Policy Speed asks for, counted from the chain height. */
+    private function outputSettled(array $row, array $o): bool
+    {
+        $min = $this->minConfirmations;
+        if ($min === 0) {
+            return $o['height'] !== null || (int) ($o['lock_signal'] ?? 1) !== 1;
+        }
+        if ($o['height'] === null) {
+            return false;
+        }
+        if ($min <= 1) {
+            return true;
+        }
+        try {
+            $tip = $this->apiFor((string) $row['network'])->tipHeight();
+        } catch (Payment_Adapter_Bitcoinsv_TemporaryError) {
+            return false;
+        }
+
+        return $tip - (int) $o['height'] + 1 >= $min;
+    }
+
+    /**
+     * Money that came in after an invoice was paid by this gateway is credited once it has enough confirmations.
+     * Until then its transaction stays Received and is looked at again.
+     *
+     * @return bool true while such money still waits
+     */
+    private function settlePendingStrays(array $row, ?object $invoice): bool
+    {
+        if ((string) $row['state'] !== 'paid' || $invoice === null) {
+            return false;
+        }
+        $waiting = false;
+        foreach ($this->presentOutputs((int) $row['id']) as $o) {
+            $tx = $this->findTransaction($o['txid'] . ':' . $o['vout']);
+            if ($tx === null || (string) $tx->status !== 'received' || (int) $tx->id === (int) ($row['fb_transaction_id'] ?? 0)) {
+                continue;
+            }
+            try {
+                $this->recordStray($row, $o, $invoice);
+            } catch (\Throwable $e) {
+                $this->log('warning', 'Could not write the BSV payment record: %s', $e->getMessage());
+            }
+            $tx = $this->findTransaction($o['txid'] . ':' . $o['vout']);
+            if ($tx !== null && (string) $tx->status === 'received') {
+                $waiting = true;
+            }
+        }
+
+        return $waiting;
     }
 
     /**
@@ -2425,15 +2673,12 @@ JS;
     private function closeOrReview(array $row, ?object $invoice): array
     {
         $store = $this->store();
-        $present = array_values(array_filter(
-            $store->listOutputs((int) $row['id']),
-            static fn (array $o): bool => (int) $o['present'] === 1
-        ));
+        $present = $this->presentOutputs((int) $row['id']);
         if ($present === []) {
             if ($row['state'] !== 'closed') {
                 $store->updateInvoiceRow((int) $row['id'], [
                     'state' => 'closed',
-                    'watch_until' => $this->now() + self::WATCH_DAYS * 86400,
+                    'watch_until' => $this->watchEnd($row),
                     'next_check_at' => $this->now() + self::WATCH_INTERVAL,
                 ]);
             }
@@ -2444,31 +2689,14 @@ JS;
             return $row;
         }
 
-        $status = $invoice === null ? 'deleted' : (string) $invoice->status;
-        $error = match ($status) {
-            'paid' => 'Bitcoin SV (BSV) payment received for an invoice that was already paid by another method. Check the payment and credit the client by hand if needed.',
-            'deleted' => 'Bitcoin SV (BSV) payment received for an invoice that was deleted. Check the payment by hand.',
-            default => 'Bitcoin SV (BSV) payment received for an invoice that is ' . $status . '. Check the payment by hand.',
-        };
-        $first = $row['state'] !== 'review';
         $store->updateInvoiceRow((int) $row['id'], ['state' => 'review']);
         $row = $store->findInvoiceRowById((int) $row['id']);
-        {
+        foreach ($present as $o) {
             try {
-                $ev = [
-                    'outputs' => $present,
-                    'eval' => ['state' => 'seen', 'received_sats' => array_sum(array_map(static fn (array $o): int => (int) $o['sats'], $present))],
-                    'quote' => $row['quote_sats'] === null ? null : ['sats' => (int) $row['quote_sats']],
-                    'currency' => (string) ($row['quote_currency'] ?? ''),
-                    'total' => (float) ($row['quote_fiat'] ?? 0),
-                ];
-                $this->ensureRecordRow($row, $ev, 'error', $error);
+                $this->recordStray($row, $o, $invoice);
             } catch (\Throwable $e) {
                 $this->log('warning', 'Could not write the BSV payment record: %s', $e->getMessage());
             }
-        }
-        if ($first) {
-            $this->log('warning', 'Bitcoin SV (BSV) payment arrived for invoice #%s, which cannot be paid now (%s).', (string) $row['invoice_id'], $status);
         }
 
         return $row;
@@ -2480,11 +2708,14 @@ JS;
 
         return $row['state'] === 'open'
             && $row['quote_at'] !== null
-            && $this->now() > (int) $row['quote_at'] + self::QUOTE_TTL + self::LATE_SLACK
+            && $this->now() > (int) $row['quote_at'] + self::QUOTE_TTL
             && $this->store()->listOutputs((int) $row['id']) === [];
     }
 
-    private function requoteIfAllowed(array $row, array $view): array
+    /**
+     * A new price is set only when the check made for this request answered and found no payment.
+     */
+    private function requoteIfAllowed(array $row, array $view, int $startedAt): array
     {
         if (empty($view['can_requote'])) {
             return $view;
@@ -2498,6 +2729,7 @@ JS;
             $row = $store->findInvoiceRowById((int) $row['id']) ?? $row;
             $invoice = $this->di['db']->load('Invoice', (int) $row['invoice_id']);
             if ($invoice && (string) $invoice->status === 'unpaid' && $row['state'] === 'open'
+                && (int) ($row['last_check_ok_at'] ?? 0) >= $startedAt - self::ACTION_RECHECK_MIN_AGE
                 && $store->listOutputs((int) $row['id']) === []) {
                 $row = $this->ensureQuote($row, $invoice, true);
 
@@ -2547,18 +2779,15 @@ JS;
         if ($row === null || !hash_equals($this->statusToken($invoiceId, (string) $row['address']), $token)) {
             return ['stale' => true];
         }
-        $mode = match ($action) {
-            'check' => 'action',
-            'requote' => 'requote',
-            default => 'poll',
-        };
+        $mode = $action === 'requote' ? 'requote' : 'poll';
         if ($action === 'requote' && !$this->requoteDue($row)) {
             // A new price is only possible for an open row without a payment, after the old one expired.
             return $this->viewForBrowser($this->viewFromStored($row));
         }
+        $startedAt = $this->now();
         $view = $this->checkRow($row, $mode);
         if ($action === 'requote') {
-            $view = $this->requoteIfAllowed($row, $view);
+            $view = $this->requoteIfAllowed($row, $view, $startedAt);
         }
 
         return $this->viewForBrowser($view);
@@ -2569,7 +2798,6 @@ JS;
      */
     public function recheckPending(): void
     {
-        // The alert email template ships in the module folder, so the cron path makes sure it is there.
         self::ensureModuleFiles();
         $this->store()->ensureSchema();
         $this->runBatch($this->gatewayId());
@@ -2587,33 +2815,6 @@ JS;
         return $view;
     }
 
-    /**
-     * Notes one batch run. The cron job counts as present after two runs
-     * at least 4 minutes apart, both within the last 15 minutes.
-     */
-    private function stampCron(int $gatewayId, int $now): void
-    {
-        $api = $this->api();
-        $key = 'bsv_gateway.cron.' . $gatewayId;
-        $prev = $api->cacheGet($key);
-        $since = $now;
-        if (is_array($prev) && isset($prev['last'], $prev['since']) && $now - (int) $prev['last'] < self::CRON_FRESH) {
-            $since = (int) $prev['since'];
-        }
-        $api->cachePut($key, ['last' => $now, 'since' => $since], 86400);
-    }
-
-    private function cronFresh(): bool
-    {
-        $value = $this->api()->cacheGet('bsv_gateway.cron.' . $this->gatewayId());
-        if (!is_array($value) || !isset($value['last'], $value['since'])) {
-            return false;
-        }
-        $now = $this->now();
-
-        return $now - (int) $value['last'] < self::CRON_FRESH && (int) $value['last'] - (int) $value['since'] >= self::CRON_GAP;
-    }
-
     private function runBatch(int $gatewayId): void
     {
         $api = $this->api();
@@ -2623,7 +2824,6 @@ JS;
             return;
         }
         $api->cachePut('bsv_gateway.batch.' . $gatewayId, $now, self::BATCH_MIN_INTERVAL);
-        $this->stampCron($gatewayId, $now);
 
         $batchLock = 'fb:bsv:batch:' . $gatewayId;
         if (!$store->lock($batchLock, 0)) {
@@ -2671,7 +2871,7 @@ JS;
                         }
                         $invoice = $this->di['db']->load('Invoice', (int) $row['invoice_id']);
                         if ($watch) {
-                            if (in_array($row['state'], ['paid', 'closed'], true)) {
+                            if (in_array($row['state'], ['paid', 'closed'], true) || ($row['state'] === 'review' && !empty($row['outcome']))) {
                                 $work[(string) $row['address']] = [$row, $invoice ?: null];
                             }
                             continue;
@@ -2767,7 +2967,7 @@ JS;
     }
 
     /**
-     * A paid or closed row was checked again. New money is recorded and shown to the admin.
+     * A paid or closed row was checked again. New money is recorded as a transaction of its own.
      */
     private function afterWatch(array $row, ?object $invoice, int $outputsBefore): void
     {
@@ -2779,9 +2979,21 @@ JS;
             'check_errors' => 0,
             'last_error' => null,
         ]);
-        if ($row['state'] === 'paid') {
-            $this->trackConfirmations($row);
+        $waiting = $row['state'] === 'paid' && $this->trackConfirmations($row);
+        $this->recordNewOutputs($row, $invoice, $outputsBefore);
+        $fresh = $store->findInvoiceRowById((int) $row['id']) ?? $row;
+        if ($this->settlePendingStrays($fresh, $invoice)) {
+            $waiting = true;
         }
+        if ($waiting) {
+            // Payments of a paid invoice are read until each has 6 confirmations.
+            $store->updateInvoiceRow((int) $row['id'], ['watch_until' => max((int) ($fresh['watch_until'] ?? 0), $now + 2 * self::WATCH_INTERVAL)]);
+        }
+    }
+
+    private function recordNewOutputs(array $row, ?object $invoice, int $outputsBefore): void
+    {
+        $store = $this->store();
         $all = $store->listOutputs((int) $row['id']);
         if (count($all) <= $outputsBefore) {
             return;
@@ -2801,25 +3013,25 @@ JS;
             'state' => $row['state'] === 'paid' ? 'paid' : 'review',
         ]);
         $row = $store->findInvoiceRowById((int) $row['id']);
-        try {
-            $this->ensureRecordRow($row, [
-                'outputs' => $present,
-                'eval' => ['state' => 'seen', 'received_sats' => $received],
-                'quote' => $row['quote_sats'] === null ? null : ['sats' => (int) $row['quote_sats']],
-                'currency' => (string) ($row['quote_currency'] ?? ''),
-                'total' => (float) ($row['quote_fiat'] ?? 0),
-            ], 'error', 'Extra Bitcoin SV (BSV) payment received after the invoice was settled or closed. Check it and refund or credit by hand.');
-        } catch (\Throwable $e) {
-            $this->log('warning', 'Could not write the BSV payment record: %s', $e->getMessage());
+        foreach (array_slice($all, $outputsBefore) as $o) {
+            if ((int) $o['present'] !== 1) {
+                continue;
+            }
+            try {
+                $this->recordStray($row, $o, $invoice);
+            } catch (\Throwable $e) {
+                $this->log('warning', 'Could not write the BSV payment record: %s', $e->getMessage());
+            }
         }
-        $this->log('warning', 'Extra Bitcoin SV (BSV) payment arrived for invoice #%s after it was settled or closed.', (string) $row['invoice_id']);
     }
 
     /**
      * Every settling output of a paid invoice is read on each watch pass until it has 6 confirmations.
      * The time of the sixth confirmation is recorded, and the output is not counted again after that.
+     *
+     * @return bool true while an output still waits for its sixth confirmation
      */
-    private function trackConfirmations(array $row): void
+    private function trackConfirmations(array $row): bool
     {
         $store = $this->store();
         $pending = array_values(array_filter(
@@ -2827,54 +3039,37 @@ JS;
             static fn (array $o): bool => empty($o['conf6_at'])
         ));
         if ($pending === []) {
-            return;
+            return false;
         }
         try {
             $tip = $this->apiFor((string) $row['network'])->tipHeight();
         } catch (Payment_Adapter_Bitcoinsv_TemporaryError) {
-            return;
+            return true;
         }
+        $waiting = false;
         foreach ($pending as $o) {
             if ($o['height'] !== null && $tip - (int) $o['height'] + 1 >= self::SETTLED_CONFIRMATIONS) {
                 $store->updateOutput((int) $o['id'], ['conf6_at' => $this->now()]);
+            } else {
+                $waiting = true;
             }
         }
+
+        return $waiting;
     }
 
+    /**
+     * An address without any payment is watched until 24 hours after its price ran out. Then it is left alone.
+     */
     private function expireDormant(int $gatewayId, int $now): void
     {
         $store = $this->store();
-        $cutoff = $now - self::ACTIVE_DAYS * 86400;
+        $cutoff = $now - (self::QUOTE_TTL + self::MONITOR);
         foreach ($store->listStaleOpenRows($gatewayId, $cutoff) as $row) {
-            $outputs = $store->listOutputs((int) $row['id']);
-            $latest = 0;
-            foreach ($outputs as $o) {
-                $latest = max($latest, (int) $o['first_seen_at']);
-            }
-            if ($latest > $cutoff) {
+            if ($this->presentOutputs((int) $row['id']) !== []) {
                 continue;
             }
             $store->updateInvoiceRow((int) $row['id'], ['state' => 'expired']);
-            $present = array_values(array_filter($outputs, static fn (array $o): bool => (int) $o['present'] === 1));
-            if ($present !== []) {
-                $received = array_sum(array_map(static fn (array $o): int => (int) $o['sats'], $present));
-                try {
-                    $ev = [
-                        'outputs' => $present,
-                        'eval' => ['state' => 'partial', 'received_sats' => $received],
-                        'quote' => $row['quote_sats'] === null ? null : ['sats' => (int) $row['quote_sats']],
-                        'currency' => (string) ($row['quote_currency'] ?? ''),
-                        'total' => (float) ($row['quote_fiat'] ?? 0),
-                    ];
-                    $this->ensureRecordRow($row, $ev, 'error', sprintf(
-                        'Partial Bitcoin SV (BSV) payment: received %s BSV of %s BSV. The invoice was not marked paid.',
-                        self::bsv($received),
-                        self::bsv($row['quote_sats'] === null ? 0 : (int) $row['quote_sats'])
-                    ));
-                } catch (\Throwable $e) {
-                    $this->log('warning', 'Could not write the BSV payment record: %s', $e->getMessage());
-                }
-            }
         }
     }
 
@@ -3194,7 +3389,7 @@ class Payment_Adapter_Bitcoinsv_Store
         'state', 'issued_at', 'issued_height', 'baseline_txids', 'nomatch_txids', 'quote_sats', 'quote_fiat',
         'quote_currency', 'quote_rate', 'quote_source', 'quote_at', 'last_check_ok_at', 'next_check_at', 'check_errors',
         'last_error', 'received_sats', 'confirmed_sats', 'fb_transaction_id', 'credited', 'paid_at', 'watch_until',
-        'invalid_at', 'invalid_txid', 'paid_over', 'paid_over_fiat',
+        'invalid_at', 'invalid_txid', 'paid_over', 'paid_over_fiat', 'outcome', 'dropped_at',
     ];
     private const OUTPUT_INSERT = [
         'bsv_invoice_id', 'txid', 'vout', 'sats', 'first_seen_at', 'prev_check_at', 'last_seen_at',
@@ -3218,7 +3413,7 @@ class Payment_Adapter_Bitcoinsv_Store
         }
         $cache = $this->di['cache'];
         try {
-            if ($cache->getItem('bsv_gateway.schema.v4')->isHit()) {
+            if ($cache->getItem('bsv_gateway.schema.v5')->isHit()) {
                 $this->schemaReady = true;
 
                 return;
@@ -3263,6 +3458,8 @@ CREATE TABLE IF NOT EXISTS `bsv_gateway_invoice` (
   `invalid_txid` CHAR(64) NULL,
   `paid_over` BIGINT UNSIGNED NOT NULL DEFAULT 0,
   `paid_over_fiat` DECIMAL(18,2) NULL,
+  `outcome` VARCHAR(12) NULL,
+  `dropped_at` INT UNSIGNED NULL,
   `created_at` DATETIME NOT NULL,
   `updated_at` DATETIME NOT NULL,
   PRIMARY KEY (`id`),
@@ -3298,7 +3495,7 @@ CREATE TABLE IF NOT EXISTS `bsv_gateway_output` (
 SQL);
             $this->migrate();
             try {
-                $item = $cache->getItem('bsv_gateway.schema.v4');
+                $item = $cache->getItem('bsv_gateway.schema.v5');
                 $item->set(1)->expiresAfter(86400);
                 $cache->save($item);
             } catch (\Throwable) {
@@ -3343,6 +3540,8 @@ SQL);
             'invalid_txid' => 'CHAR(64) NULL',
             'paid_over' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
             'paid_over_fiat' => 'DECIMAL(18,2) NULL',
+            'outcome' => 'VARCHAR(12) NULL',
+            'dropped_at' => 'INT UNSIGNED NULL',
         ] as $column => $type) {
             if (!$has('bsv_gateway_invoice', $column)) {
                 $db->executeStatement('ALTER TABLE `bsv_gateway_invoice` ADD COLUMN `' . $column . '` ' . $type . ' AFTER `watch_until`');
@@ -3404,13 +3603,6 @@ SQL);
     public function maxIndex(string $fp): ?int
     {
         $max = $this->db()->fetchOne('SELECT MAX(addr_index) FROM `bsv_gateway_invoice` WHERE xpub_fp = :fp', ['fp' => $fp]);
-
-        return $max === null || $max === false ? null : (int) $max;
-    }
-
-    public function maxPaidIndex(string $fp): ?int
-    {
-        $max = $this->db()->fetchOne('SELECT MAX(addr_index) FROM `bsv_gateway_invoice` WHERE xpub_fp = :fp AND received_sats > 0', ['fp' => $fp]);
 
         return $max === null || $max === false ? null : (int) $max;
     }
@@ -3510,7 +3702,7 @@ SQL);
     public function listWatchRows(int $gateway, int $now): array
     {
         return $this->db()->fetchAllAssociative(
-            "SELECT * FROM `bsv_gateway_invoice` WHERE gateway_id = :gw AND state IN ('paid', 'closed') AND watch_until IS NOT NULL AND watch_until > :now AND next_check_at <= :now2 ORDER BY next_check_at, id LIMIT 100",
+            "SELECT * FROM `bsv_gateway_invoice` WHERE gateway_id = :gw AND (state IN ('paid', 'closed') OR (state = 'review' AND outcome IS NOT NULL AND outcome <> '')) AND watch_until IS NOT NULL AND watch_until > :now AND next_check_at <= :now2 ORDER BY next_check_at, id LIMIT 100",
             ['gw' => $gateway, 'now' => $now, 'now2' => $now]
         );
     }
@@ -3556,22 +3748,13 @@ abstract class Payment_Adapter_Bitcoinsv_Provider
         return true;
     }
 
-    /** @return array<string, string> */
-    abstract public function authHeaders(string $key): array;
+    abstract public function gap(): float;
 
-    /** A key belongs to one network. */
-    public function keyUsable(string $key): bool
+    abstract public function perSecond(): int;
+
+    public function perMinute(): int
     {
-        return true;
-    }
-
-    abstract public function gap(bool $keyed): float;
-
-    abstract public function perSecond(bool $keyed): int;
-
-    public function perMinute(bool $keyed): int
-    {
-        return $keyed ? 240 : 50;
+        return 50;
     }
 
     public function perDay(): int
@@ -3639,24 +3822,14 @@ class Payment_Adapter_Bitcoinsv_Provider_WhatsOnChain extends Payment_Adapter_Bi
         return 'https://api.whatsonchain.com/v1/bsv/' . $this->network;
     }
 
-    public function authHeaders(string $key): array
+    public function gap(): float
     {
-        return ['Authorization' => $key];
+        return 1.1;
     }
 
-    public function keyUsable(string $key): bool
+    public function perSecond(): int
     {
-        return str_starts_with(strtolower($key), 'testnet_') === ($this->network === 'test');
-    }
-
-    public function gap(bool $keyed): float
-    {
-        return $keyed ? 0.25 : 1.1;
-    }
-
-    public function perSecond(bool $keyed): int
-    {
-        return $keyed ? 4 : 1;
+        return 1;
     }
 
     public function historyCall(array $addresses): array
@@ -3754,29 +3927,14 @@ class Payment_Adapter_Bitcoinsv_Provider_BananaBlocks extends Payment_Adapter_Bi
         return $this->network === 'main';
     }
 
-    public function authHeaders(string $key): array
-    {
-        return ['Authorization' => 'Bearer ' . $key];
-    }
-
-    public function keyUsable(string $key): bool
-    {
-        return !str_starts_with(strtolower($key), 'bb_test_');
-    }
-
-    public function gap(bool $keyed): float
+    public function gap(): float
     {
         return 1.0;
     }
 
-    public function perSecond(bool $keyed): int
+    public function perSecond(): int
     {
         return 1;
-    }
-
-    public function perMinute(bool $keyed): int
-    {
-        return 50;
     }
 
     public function coolDown(int $retryAfter, string $body = ''): int
@@ -3827,24 +3985,14 @@ class Payment_Adapter_Bitcoinsv_Provider_Bitails extends Payment_Adapter_Bitcoin
         return $this->network === 'main';
     }
 
-    public function authHeaders(string $key): array
-    {
-        return ['apikey' => $key];
-    }
-
-    public function gap(bool $keyed): float
+    public function gap(): float
     {
         return 0.2;
     }
 
-    public function perSecond(bool $keyed): int
+    public function perSecond(): int
     {
         return 5;
-    }
-
-    public function perMinute(bool $keyed): int
-    {
-        return 50;
     }
 
     public function perDay(): int
@@ -3993,7 +4141,7 @@ class Payment_Adapter_Bitcoinsv_Api
 
     /** Currencies BananaBlocks documents for its exchange rate. */
     public const BANANABLOCKS_CURRENCIES = ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY', 'CNY'];
-    private const RATE_SOURCES = ['bananablocks', 'whatsonchain', 'coingecko'];
+    private const RATE_SOURCES = ['coingecko', 'bananablocks'];
     /** A BananaBlocks rate older than this many seconds is not used. */
     private const RATE_MAX_AGE = 600;
     private const RATE_MAX_AHEAD = 300;
@@ -4004,39 +4152,16 @@ class Payment_Adapter_Bitcoinsv_Api
     private ?\Closure $clock = null;
     private ?\Closure $sleeper = null;
     private string $baseUrl = '';
-    private string $preferred = 'whatsonchain';
-    private bool $fallback = false;
-    private string $rateSource = 'coingecko';
-    private string $rateFallback = 'none';
-    /** @var array<string, string> */
-    private array $keys = [];
     /** @var array<string, Payment_Adapter_Bitcoinsv_Provider> */
     private array $providerObjects = [];
 
-    /**
-     * @param array{preferred?: string, fallback?: bool, rate_source?: string, rate_fallback?: string, keys?: array<string, string>} $options
-     */
-    public function __construct(private $di, private string $network, string $wocKey, string $baseUrl, array $options = [])
+    public function __construct(private $di, private string $network, string $baseUrl = '')
     {
         $baseUrl = trim($baseUrl);
         if ($baseUrl !== '' && preg_match('#^https?://\S+$#', $baseUrl) === 1) {
             $this->baseUrl = rtrim($baseUrl, '/');
         }
         $this->network = $network === 'test' ? 'test' : 'main';
-        $preferred = (string) ($options['preferred'] ?? 'whatsonchain');
-        $this->preferred = in_array($preferred, ['whatsonchain', 'bananablocks'], true) ? $preferred : 'whatsonchain';
-        $this->fallback = !empty($options['fallback']);
-        // A setting that is missing or not known gets the default: CoinGecko first, no fallback.
-        $rateSource = strtolower(trim((string) ($options['rate_source'] ?? '')));
-        $this->rateSource = in_array($rateSource, self::RATE_SOURCES, true) ? $rateSource : 'coingecko';
-        $rateFallback = strtolower(trim((string) ($options['rate_fallback'] ?? '')));
-        $this->rateFallback = in_array($rateFallback, self::RATE_SOURCES, true) ? $rateFallback : 'none';
-        $this->keys = ['whatsonchain' => $wocKey];
-        foreach ((array) ($options['keys'] ?? []) as $name => $key) {
-            if (in_array($name, self::PROVIDERS, true) && is_string($key)) {
-                $this->keys[$name] = trim($key);
-            }
-        }
         $this->providerObjects = [
             'whatsonchain' => new Payment_Adapter_Bitcoinsv_Provider_WhatsOnChain($this->network),
             'bananablocks' => new Payment_Adapter_Bitcoinsv_Provider_BananaBlocks($this->network),
@@ -4060,8 +4185,8 @@ class Payment_Adapter_Bitcoinsv_Api
     }
 
     /**
-     * The providers that are asked, in order. Test Mode asks WhatsOnChain only.
-     * The preferred one comes first, then the rest in the fixed order, Bitails last.
+     * The providers that are asked, in the fixed order: WhatsOnChain, BananaBlocks, Bitails.
+     * Test Mode asks WhatsOnChain only.
      *
      * @return list<Payment_Adapter_Bitcoinsv_Provider>
      */
@@ -4070,16 +4195,8 @@ class Payment_Adapter_Bitcoinsv_Api
         if ($this->network === 'test') {
             return [$this->providerObjects['whatsonchain']];
         }
-        $names = [$this->preferred];
-        if ($this->fallback) {
-            foreach (self::PROVIDERS as $name) {
-                if ($name !== $this->preferred) {
-                    $names[] = $name;
-                }
-            }
-        }
 
-        return array_map(fn (string $n) => $this->providerObjects[$n], $names);
+        return array_values($this->providerObjects);
     }
 
     /**
@@ -4134,12 +4251,11 @@ class Payment_Adapter_Bitcoinsv_Api
     }
 
     /**
-     * @param array<string, string> $authHeaders
      * @return array{status: int, body: string, retry_after: int, headers: array<string, string>}
      */
-    private function request(string $method, string $url, ?array $json, array $authHeaders): array
+    private function request(string $method, string $url, ?array $json): array
     {
-        $headers = ['Accept' => 'application/json'] + $authHeaders;
+        $headers = ['Accept' => 'application/json'];
         $options = ['timeout' => self::TIMEOUT, 'max_duration' => self::MAX_DURATION, 'headers' => $headers];
         if ($json !== null) {
             $options['json'] = $json;
@@ -4176,32 +4292,6 @@ class Payment_Adapter_Bitcoinsv_Api
         $v = $this->cacheGet($key);
 
         return is_numeric($v) ? (int) $v : 0;
-    }
-
-    /**
-     * The key that is sent to one provider on this network, or '' for no key.
-     * The value "none" means no key. A key that the provider refused is not sent
-     * again for an hour.
-     */
-    private function keyFor(string $provider): string
-    {
-        $key = $this->keys[$provider] ?? '';
-        if ($key === '' || strtolower($key) === 'none') {
-            return '';
-        }
-        if (!$this->providerObjects[$provider]->keyUsable($key)) {
-            return '';
-        }
-        if ($this->cacheGet($this->keyBadKey($provider, $key)) !== null) {
-            return '';
-        }
-
-        return $key;
-    }
-
-    private function keyBadKey(string $provider, string $key): string
-    {
-        return 'bsv_gateway.' . $provider . '.keybad.' . substr(hash('sha256', $key), 0, 12);
     }
 
     private function logError(string $message, string ...$args): void
@@ -4246,7 +4336,7 @@ class Payment_Adapter_Bitcoinsv_Api
      * Counts one call to one provider. A database lock makes the check, the wait and
      * the count one step for all PHP workers, and calls start at least one gap apart.
      */
-    private function spend(string $provider, bool $keyed): void
+    private function spend(string $provider): void
     {
         $locked = $this->budgetLock($provider);
         if ($locked === false) {
@@ -4254,7 +4344,7 @@ class Payment_Adapter_Bitcoinsv_Api
         }
 
         try {
-            $this->spendLocked($provider, $keyed);
+            $this->spendLocked($provider);
         } finally {
             if ($locked === true) {
                 $this->budgetUnlock($provider);
@@ -4274,7 +4364,7 @@ class Payment_Adapter_Bitcoinsv_Api
         return null;
     }
 
-    private function spendLocked(string $provider, bool $keyed): void
+    private function spendLocked(string $provider): void
     {
         $p = $this->providerObjects[$provider];
         $label = $p->label();
@@ -4284,8 +4374,8 @@ class Payment_Adapter_Bitcoinsv_Api
             throw new Payment_Adapter_Bitcoinsv_TemporaryError($label . ' asked for a pause.', $left);
         }
 
-        $perSecond = $p->perSecond($keyed);
-        $perMinute = $p->perMinute($keyed);
+        $perSecond = $p->perSecond();
+        $perMinute = $p->perMinute();
         $prefix = 'bsv_gateway.budget.' . $provider . '.';
 
         if ($p->perDay() > 0 && $this->counter($prefix . 'd.' . gmdate('Ymd', $now)) >= $p->perDay()) {
@@ -4297,7 +4387,7 @@ class Payment_Adapter_Bitcoinsv_Api
         if ($this->clock === null) {
             $last = $this->cacheGet('bsv_gateway.' . $provider . '.last');
             if (is_numeric($last)) {
-                $wait = (float) $last + $p->gap($keyed) - microtime(true);
+                $wait = (float) $last + $p->gap() - microtime(true);
                 if ($wait > 0) {
                     usleep((int) (min($wait, 1.2) * 1000000));
                 }
@@ -4345,7 +4435,7 @@ class Payment_Adapter_Bitcoinsv_Api
 
     /**
      * Same as callProvider() for a full URL on the provider's own host. It shares the call
-     * budget, the pause after a 429 and the key rules of the provider.
+     * budget and the pause after a 429.
      *
      * @return array{status: int, data: mixed, headers: array<string, string>}
      */
@@ -4353,15 +4443,8 @@ class Payment_Adapter_Bitcoinsv_Api
     {
         $name = $p->name();
         $label = $p->label();
-        $key = $this->keyFor($name);
-        $this->spend($name, $key !== '');
-        $r = $this->request($method, $url, $json, $key !== '' ? $p->authHeaders($key) : []);
-        if ($key !== '' && in_array($r['status'], [401, 403], true)) {
-            $this->cachePut($this->keyBadKey($name, $this->keys[$name]), 1, 3600);
-            $this->logError($label . ' refused the API key (HTTP %s). Checks run without the key until it is replaced.', (string) $r['status']);
-            $this->spend($name, false);
-            $r = $this->request($method, $url, $json, []);
-        }
+        $this->spend($name);
+        $r = $this->request($method, $url, $json);
         $status = $r['status'];
 
         if ($status === 429) {
@@ -4370,7 +4453,7 @@ class Payment_Adapter_Bitcoinsv_Api
             throw new Payment_Adapter_Bitcoinsv_TemporaryError($label . ' is limiting requests.', $wait);
         }
         if (in_array($status, [400, 401, 403], true)) {
-            throw new Payment_Adapter_Bitcoinsv_TemporaryError($label . ' refused the request (HTTP ' . $status . '). Check the API key.');
+            throw new Payment_Adapter_Bitcoinsv_TemporaryError($label . ' refused the request (HTTP ' . $status . ').');
         }
         if ($status === 404) {
             return ['status' => 404, 'data' => null, 'headers' => $r['headers']];
@@ -4594,10 +4677,9 @@ class Payment_Adapter_Bitcoinsv_Api
     /**
      * @return array{status: int, data: ?array, retry_after: int}
      */
-    private function jsonFull(string $url, bool $isWoc = false): array
+    private function jsonFull(string $url): array
     {
-        $key = $isWoc ? $this->keyFor('whatsonchain') : '';
-        $r = $this->request('GET', $url, null, $key !== '' ? ['Authorization' => $key] : []);
+        $r = $this->request('GET', $url, null);
         $data = null;
         if ($r['status'] === 200) {
             $decoded = json_decode($r['body'], true);
@@ -4605,11 +4687,6 @@ class Payment_Adapter_Bitcoinsv_Api
         }
 
         return ['status' => $r['status'], 'data' => $data, 'retry_after' => $r['retry_after']];
-    }
-
-    private function json(string $url, bool $isWoc = false): ?array
-    {
-        return $this->jsonFull($url, $isWoc)['data'];
     }
 
     /**
@@ -4665,13 +4742,6 @@ class Payment_Adapter_Bitcoinsv_Api
         return self::validRate($data['rate'] ?? null);
     }
 
-    private function whatsonchainRate(): ?float
-    {
-        $this->spend('whatsonchain', $this->keyFor('whatsonchain') !== '');
-
-        return self::validRate($this->json('https://api.whatsonchain.com/v1/bsv/main/exchangerate', true)['rate'] ?? null);
-    }
-
     /**
      * Fiat per 1 BSV, or null when no source answers. Never throws.
      */
@@ -4682,46 +4752,39 @@ class Payment_Adapter_Bitcoinsv_Api
 
     /**
      * Fiat per 1 BSV and the service that set it, or null when no source has a price.
-     * The primary rate source is asked first when it has the currency. The fallback is asked
-     * only when the primary gives no price, differs from it and has the currency. Never throws.
+     * CoinGecko is asked first. BananaBlocks is asked only when CoinGecko gives no price and
+     * BananaBlocks has the currency. Never throws.
      *
+     * With $fresh the saved answers are skipped, and $errors gets one line for each source that
+     * gave no price.
+     *
+     * @param list<string> $errors
      * @return ?array{rate: float, source: string}
      */
-    public function rateQuote(string $currency): ?array
+    public function rateQuote(string $currency, bool $fresh = false, array &$errors = []): ?array
     {
         $cur = strtoupper(trim($currency));
         if (preg_match('/^[A-Z]{3,10}$/', $cur) !== 1) {
             return null;
         }
         $key = 'bsv_gateway.rate.' . $cur;
-        $cached = $this->cacheGet($key);
+        $cached = $fresh ? null : $this->cacheGet($key);
         if (is_array($cached) && in_array($cached['source'] ?? null, self::RATE_SOURCES, true)
             && self::validRate($cached['rate'] ?? null) !== null) {
             return ['rate' => (float) $cached['rate'], 'source' => (string) $cached['source']];
         }
-        if ($this->cacheGet('bsv_gateway.rate.fail.' . $cur) !== null) {
+        if (!$fresh && $this->cacheGet('bsv_gateway.rate.fail.' . $cur) !== null) {
             return null;
         }
 
-        $sources = [];
-        $order = [$this->rateSource];
-        if ($this->rateFallback !== 'none' && $this->rateFallback !== $this->rateSource) {
-            $order[] = $this->rateFallback;
-        }
-        foreach ($order as $name) {
-            if ($name === 'bananablocks' && in_array($cur, self::BANANABLOCKS_CURRENCIES, true)) {
-                $sources[$name] = fn () => $this->bananablocksRate($cur);
-            } elseif ($name === 'whatsonchain' && $cur === 'USD') {
-                $sources[$name] = fn () => $this->whatsonchainRate();
-            } elseif ($name === 'coingecko') {
-                $sources[$name] = fn () => $this->coingeckoRate($cur);
-            }
-        }
-
         $found = null;
-        foreach ($sources as $name => $source) {
+        foreach (self::RATE_SOURCES as $name) {
+            if ($name === 'bananablocks' && !in_array($cur, self::BANANABLOCKS_CURRENCIES, true)) {
+                $errors[] = 'BananaBlocks does not have ' . $cur . '.';
+                continue;
+            }
             try {
-                $rate = $source();
+                $rate = $name === 'coingecko' ? $this->coingeckoRate($cur) : $this->bananablocksRate($cur);
             } catch (\Throwable) {
                 $rate = null;
             }
@@ -4729,6 +4792,7 @@ class Payment_Adapter_Bitcoinsv_Api
                 $found = ['rate' => $rate, 'source' => $name];
                 break;
             }
+            $errors[] = ($name === 'coingecko' ? 'CoinGecko' : 'BananaBlocks') . ' gave no price.';
         }
 
         if ($found === null) {
@@ -4740,6 +4804,7 @@ class Payment_Adapter_Bitcoinsv_Api
 
             return null;
         }
+        $errors = [];
         $this->cachePut($key, $found, 120);
 
         return $found;
@@ -4752,21 +4817,21 @@ class Payment_Adapter_Bitcoinsv_Api
 class Payment_Adapter_Bitcoinsv_Rules
 {
     private const WINDOW = 900;
-    private const GRACE = 7200;
-    private const GRACE_SHORT = 1800;
     private const LATE_SLACK = 300;
-    private const CHECK_GAP = 600;
-    private const FLOOR_PCT = 85;
-    private const MIN_SATS = 546;
-    private const COIN = 100_000_000;
 
     /**
+     * The price window is fixed: 15 minutes from the moment the price was set. A payment first seen by the
+     * deadline, or within one cron interval after it, is on time. A payment seen later is late and never pays
+     * the invoice. The price is locked once set: the live rate is not used.
+     *
      * @param ?array{sats: int, fiat: float, currency: string, at: int} $quote
-     * @param list<array{txid: string, vout: int, sats: int, first_seen_at: int, prev_check_at: ?int, height: ?int, block_time: ?int}> $outputs
+     * @param list<array{txid: string, vout: int, sats: int, first_seen_at: int, height: ?int}> $outputs
      *
-     * over_sats is what a paid invoice received above the amount it asked for (BTCPay's "Paid over").
+     * over_sats is what a paid invoice received above the amount it asked for ("Paid over").
+     * State "short" means the on-time payments stayed below the amount when the price ran out,
+     * state "late" means only a full payment that arrived after the price ran out.
      *
-     * @return array{state: string, paid: bool, needs_rate: bool, received_sats: int, confirmed_sats: int, due_sats: ?int, deadline: ?int, quote_honored: bool, quote_valid: bool, classes: array<string, string>, over_sats: int, over_fiat: float}
+     * @return array{state: string, paid: bool, received_sats: int, confirmed_sats: int, on_time_sats: int, due_sats: ?int, deadline: ?int, quote_honored: bool, quote_valid: bool, classes: array<string, string>, counted: list<string>, over_sats: int, over_fiat: float}
      */
     public static function evaluate(
         ?array $quote,
@@ -4775,8 +4840,8 @@ class Payment_Adapter_Bitcoinsv_Rules
         array $outputs,
         int $minConf,
         float $tolPct,
-        ?float $liveRate,
-        int $now
+        int $now,
+        ?int $tip = null
     ): array {
         $received = 0;
         $confirmed = 0;
@@ -4787,156 +4852,86 @@ class Payment_Adapter_Bitcoinsv_Rules
             }
         }
         $result = [
-            'state' => 'not_ready', 'paid' => false, 'needs_rate' => false, 'received_sats' => $received,
-            'confirmed_sats' => $confirmed, 'due_sats' => null, 'deadline' => null, 'quote_honored' => false,
-            'quote_valid' => false, 'classes' => [], 'over_sats' => 0, 'over_fiat' => 0.0,
+            'state' => 'not_ready', 'paid' => false, 'received_sats' => $received, 'confirmed_sats' => $confirmed,
+            'on_time_sats' => 0, 'due_sats' => null, 'deadline' => null, 'quote_honored' => false, 'quote_valid' => false,
+            'classes' => [], 'counted' => [], 'over_sats' => 0, 'over_fiat' => 0.0,
         ];
         if ($quote === null) {
             return $result;
         }
 
-        // With 0 confirmations an output whose transaction signals a lock time still waits for 1 confirmation.
-        $eligible = $minConf === 0
-            ? array_values(array_filter($outputs, static fn (array $o): bool => $o['height'] !== null || empty($o['lock'])))
-            : array_values(array_filter($outputs, static fn (array $o): bool => $o['height'] !== null));
         $q = $quote['sats'];
+        $deadline = $quote['at'] + self::WINDOW;
+        $limit = $deadline + self::LATE_SLACK;
         $quoteValid = $quote['currency'] === $currency && abs($quote['fiat'] - $total) < 0.005;
-        $liveReq = $liveRate !== null ? max(self::MIN_SATS, (int) round($total / $liveRate * self::COIN)) : null;
+        // The price stays what it was when the amount was set, so a changed total scales the amount by it.
+        $target = null;
+        if ($quoteValid) {
+            $target = $q;
+        } elseif ($quote['currency'] === $currency && $quote['fiat'] > 0) {
+            $target = (int) ceil($total * $q / $quote['fiat'] - 1e-6);
+        }
 
         usort($outputs, static fn (array $a, array $b): int => [$a['first_seen_at'], $a['txid'], $a['vout']] <=> [$b['first_seen_at'], $b['txid'], $b['vout']]);
 
-        // Classify each output. The deadline moves only for payments the server saw in time,
-        // and never past 30 minutes after the amount was set.
-        $original = $quote['at'] + self::WINDOW;
-        $deadline = $original;
-        $cap = $quote['at'] + 2 * self::WINDOW;
-        $kind = [];
+        $classes = [];
+        $onTime = 0;
+        $late = 0;
+        $counted = [];
+        $eligible = 0;
         foreach ($outputs as $o) {
             $key = $o['txid'] . ':' . $o['vout'];
-            if (!$quoteValid) {
-                $kind[$key] = 'late';
-            } elseif ($o['first_seen_at'] <= $deadline) {
-                $kind[$key] = 'seen';
-                $deadline = min(max($deadline, $o['first_seen_at'] + self::WINDOW), $cap);
-            } elseif ($o['first_seen_at'] <= $deadline + self::LATE_SLACK) {
-                $kind[$key] = 'seen';
-            } elseif ($o['prev_check_at'] !== null && $o['prev_check_at'] > $deadline + self::LATE_SLACK) {
-                $kind[$key] = 'late';
-            } elseif ($o['block_time'] !== null) {
-                // A long grace only when the server was checking the address shortly before the deadline.
-                $grace = $o['prev_check_at'] !== null && $o['prev_check_at'] >= $deadline - self::CHECK_GAP
-                    ? self::GRACE
-                    : self::GRACE_SHORT;
-                $kind[$key] = $o['block_time'] <= $deadline + $grace ? 'block' : 'late';
+            if ($o['first_seen_at'] > $limit) {
+                $classes[$key] = 'late';
+                $late += $o['sats'];
+                continue;
+            }
+            $classes[$key] = 'on_time';
+            $onTime += $o['sats'];
+            // With 0 confirmations an output whose transaction signals a lock time still waits for 1 confirmation.
+            // With 2 or 6 the confirmations are counted from the chain height.
+            if ($minConf === 0) {
+                $ok = $o['height'] !== null || empty($o['lock']);
             } else {
-                $kind[$key] = 'undecided';
+                $ok = $o['height'] !== null && ($minConf <= 1 || ($tip !== null && $tip - $o['height'] + 1 >= $minConf));
             }
-        }
-        $classes = [];
-        foreach ($kind as $key => $k) {
-            $classes[$key] = $k === 'seen' || $k === 'block' ? 'on_time' : ($k === 'late' ? 'late' : 'undecided');
-        }
-
-        $floorOk = $quoteValid && $liveReq !== null && $q >= (int) floor($liveReq * self::FLOOR_PCT / 100);
-        $strictOnly = true;
-        foreach ($eligible as $o) {
-            if ($o['first_seen_at'] > $original) {
-                $strictOnly = false;
-                break;
+            if ($ok) {
+                $eligible += $o['sats'];
+                $counted[] = $key;
             }
         }
 
-        $honored = null;
-        if ($quoteValid && $liveRate === null) {
-            $honored = $strictOnly ? true : null;
-        } else {
-            $honored = $quoteValid && $floorOk;
-        }
-
-        $valueIn = static function (array $set, bool $undecidedOnTime = false) use ($kind, $liveRate, $q, $total): ?int {
-            $on = 0;
-            $late = 0;
-            $onKinds = $undecidedOnTime ? ['seen', 'block', 'undecided'] : ['seen', 'block'];
-            foreach ($set as $o) {
-                if (in_array($kind[$o['txid'] . ':' . $o['vout']] ?? 'late', $onKinds, true)) {
-                    $on += $o['sats'];
-                } else {
-                    $late += $o['sats'];
-                }
-            }
-            if ($late === 0) {
-                return $on;
-            }
-            if ($liveRate === null) {
-                return null;
-            }
-
-            return $on + (int) floor(($late / self::COIN) * $liveRate * $q / $total + 1e-6);
-        };
-
-        $needsRate = false;
-        $target = $q;
-        if ($honored === true) {
-            $seffElig = $valueIn($eligible);
-            $seffAll = $valueIn($outputs, true);
-        } elseif ($honored === false) {
-            if ($liveReq === null) {
-                $needsRate = true;
-                $seffElig = null;
-                $seffAll = null;
-            } else {
-                $target = $liveReq;
-                $seffElig = array_sum(array_column($eligible, 'sats'));
-                $seffAll = $received;
-            }
-        } else {
-            $seffElig = null;
-            $seffAll = null;
-        }
-        if ($seffElig === null || $seffAll === null) {
-            $needsRate = true;
-        }
-
-        $minAccept = (int) floor($target * (1 - $tolPct / 100));
-        $paid = !$needsRate && $seffElig >= $minAccept && $seffElig > 0;
-        $wouldPayAll = !$needsRate && $seffAll >= $minAccept && $seffAll > 0;
-
+        $minAccept = $target === null ? null : (int) floor($target * (1 - $tolPct / 100));
+        $paid = $minAccept !== null && $eligible >= $minAccept && $eligible > 0;
         if ($paid) {
             $state = 'paid';
         } elseif ($received === 0) {
-            $state = $now <= $quote['at'] + self::WINDOW ? 'waiting' : 'expired';
-        } elseif ($needsRate || $wouldPayAll) {
+            $state = $now <= $deadline ? 'waiting' : 'expired';
+        } elseif ($minAccept === null || ($onTime >= $minAccept && $onTime > 0)) {
+            // Without a target (the invoice currency changed) nothing can be judged: the payment waits for the merchant.
             $state = 'seen';
-        } else {
+        } elseif ($now <= $limit) {
             $state = 'partial';
+        } elseif ($onTime === 0 && $minAccept !== null && $late >= $minAccept) {
+            $state = 'late';
+        } else {
+            $state = 'short';
         }
 
-        $over = $paid ? max(0, (int) $seffElig - $target) : 0;
-        $due = null;
-        if ($paid) {
-            $due = 0;
-        } elseif ($honored === true && $now <= $deadline && $seffAll !== null) {
-            $due = max(0, $q - $seffAll);
-        } elseif ($liveRate !== null) {
-            if ($honored === true && $seffAll !== null) {
-                $remaining = max(0.0, $total * ($q - $seffAll) / $q);
-            } else {
-                $remaining = max(0.0, $total - $received * $liveRate / self::COIN);
-            }
-            $due = (int) ceil($remaining / $liveRate * self::COIN - 1e-6);
-        }
+        $over = $paid ? max(0, $eligible - (int) $target) : 0;
 
         return [
             'state' => $state,
             'paid' => $paid,
-            'needs_rate' => $needsRate,
             'received_sats' => $received,
             'confirmed_sats' => $confirmed,
-            'due_sats' => $due,
-            'deadline' => $honored === true ? $deadline : null,
-            'quote_honored' => $honored === true,
+            'on_time_sats' => $onTime,
+            'due_sats' => $target === null ? null : ($paid ? 0 : max(0, $target - $onTime)),
+            'deadline' => $deadline,
+            'quote_honored' => $quoteValid,
             'quote_valid' => $quoteValid,
             'classes' => $classes,
+            'counted' => $counted,
             'over_sats' => $over,
             'over_fiat' => $over > 0 && $target > 0 ? round($total * $over / $target, 2) : 0.0,
         ];

@@ -1,6 +1,6 @@
 {
     "name": "bitcoinsv-data/fossbilling-bsv-gateway",
-    "description": "Bitcoin SV (BSV) payment gateway for FOSSBilling. Each invoice gets its own address from the merchant's account xpub.",
+    "description": "Accept Bitcoin SV (BSV) payments on FOSSBilling invoices, straight into your own wallet.",
     "type": "library",
     "license": "Apache-2.0",
     "keywords": [

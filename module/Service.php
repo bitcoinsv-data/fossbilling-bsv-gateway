@@ -14,9 +14,6 @@ use FOSSBilling\InjectionAwareInterface;
 
 class Service implements InjectionAwareInterface
 {
-    /** System setting that records the first time the module was seen active. Same name as in the gateway. */
-    public const MODULE_AUTO_PARAM = 'bsv_gateway_module_auto';
-
     protected ?\Pimple\Container $di = null;
 
     public function setDi(\Pimple\Container $di): void
@@ -29,20 +26,8 @@ class Service implements InjectionAwareInterface
         return $this->di;
     }
 
-    /**
-     * Runs when the module is activated. It only records that the module has been active once,
-     * so that the gateway does not switch it on again after an admin turns it off.
-     */
     public function install(): bool
     {
-        try {
-            if ($this->di !== null) {
-                self::recordFirstActivation($this->di);
-            }
-        } catch (\Throwable) {
-            // Activation must not fail because of this record.
-        }
-
         return true;
     }
 
@@ -85,11 +70,6 @@ class Service implements InjectionAwareInterface
     {
         $di = $event->getDi();
         try {
-            self::recordFirstActivation($di);
-        } catch (\Throwable) {
-            // The record is optional here.
-        }
-        try {
             if (!self::loadAdapter()) {
                 self::logHourly($di, 'bsv_gateway.cron.noadapter', 'info', 'Bitcoin SV (BSV): the payment gateway is not installed. The cron check was skipped.');
 
@@ -98,7 +78,7 @@ class Service implements InjectionAwareInterface
             $rows = $di['db']->find('PayGateway', 'gateway = ?', ['Bitcoinsv']);
             foreach ($rows as $row) {
                 $config = json_decode((string) ($row->config ?? ''), true);
-                if (!is_array($config) || trim((string) ($config['xpub'] ?? '')) === '') {
+                if (!is_array($config) || trim((string) ($config[!empty($row->test_mode) ? 'tpub' : 'xpub'] ?? '')) === '') {
                     // A gateway without an xpub has nothing to check.
                     continue;
                 }
@@ -110,19 +90,6 @@ class Service implements InjectionAwareInterface
             }
         } catch (\Throwable $e) {
             self::logHourly($di, 'bsv_gateway.cron.fail', 'error', 'Bitcoin SV (BSV): the cron check failed: ' . $e->getMessage());
-        }
-    }
-
-    /**
-     * Sets the setting when it is empty. The cron hook runs only while the module is active, so a
-     * shop that updates with the module already active gets the record too.
-     */
-    private static function recordFirstActivation(\Pimple\Container $di): void
-    {
-        $system = $di['mod_service']('system');
-        $value = $system->getParamValue(self::MODULE_AUTO_PARAM, null);
-        if ($value === null || trim((string) $value) === '') {
-            $system->setParamValue(self::MODULE_AUTO_PARAM, date('Y-m-d H:i:s'), true);
         }
     }
 

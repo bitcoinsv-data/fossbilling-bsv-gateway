@@ -3,11 +3,12 @@
 declare(strict_types=1);
 
 /**
- * Chain data providers: normalisation, fallback, pacing and keys.
+ * Chain data providers: normalisation, fallback, pacing and no keys.
  * Fixtures use made-up transaction ids and well known test addresses.
  */
 
-function provRig(array $options = [], string $woc = '', string $network = 'main'): array
+/** @param ?list<string> $only the chain data services that may be asked, or null for the real order */
+function provRig(?array $only = null, string $network = 'main'): array
 {
     $t = new stdClass();
     $t->now = 1_800_000_000;
@@ -19,7 +20,10 @@ function provRig(array $options = [], string $woc = '', string $network = 'main'
     $di['cache'] = $cache;
     $di['http_client'] = $http;
     $di['logger'] = $logger;
-    $api = new Payment_Adapter_Bitcoinsv_Api($di, $network, $woc, '', $options);
+    $api = new RestrictedApi($di, $network, '');
+    if ($only !== null) {
+        $api->only = $only;
+    }
     $api->useClock(fn (): int => $t->now);
     setPrivate($api, 'sleeper', function () use ($t): void {
         $t->now++;
@@ -52,20 +56,12 @@ $wocHistory = fn (string $addr, array $unc, array $con) => ['address' => $addr, 
 
 // ---- Provider list and order ----
 [$api] = provRig();
-assertEquals(['whatsonchain'], array_map(fn ($p) => $p->name(), $api->providers()), 'Default: WhatsOnChain only when the fallback is off');
-[$api] = provRig(['fallback' => true]);
-assertEquals(['whatsonchain', 'bananablocks', 'bitails'], array_map(fn ($p) => $p->name(), $api->providers()), 'Fallback on: fixed order, Bitails last');
-[$api] = provRig(['fallback' => true, 'preferred' => 'bananablocks']);
-assertEquals(['bananablocks', 'whatsonchain', 'bitails'], array_map(fn ($p) => $p->name(), $api->providers()), 'Preferred BananaBlocks goes first, Bitails stays last');
-[$api] = provRig(['fallback' => false, 'preferred' => 'bananablocks']);
-assertEquals(['bananablocks'], array_map(fn ($p) => $p->name(), $api->providers()), 'Fallback off: only the preferred provider');
-[$api] = provRig(['fallback' => true, 'preferred' => 'bitails']);
-assertEquals('whatsonchain', $api->providers()[0]->name(), 'Bitails is never the preferred provider');
-[$api] = provRig(['fallback' => true, 'preferred' => 'bananablocks'], '', 'test');
+assertEquals(['whatsonchain', 'bananablocks', 'bitails'], array_map(fn ($p) => $p->name(), $api->providers()), 'Fixed order: WhatsOnChain, BananaBlocks, Bitails last');
+[$api] = provRig(null, 'test');
 assertEquals(['whatsonchain'], array_map(fn ($p) => $p->name(), $api->providers()), 'Test Mode asks WhatsOnChain only');
 
 // ---- WhatsOnChain and BananaBlocks normalisation ----
-[$api, $http] = provRig(['fallback' => false, 'preferred' => 'bananablocks']);
+[$api, $http] = provRig(['bananablocks']);
 $http->route('POST', '/addresses/history/all', fn () => [200, json_encode([
     $wocHistory($PA, [['tx_hash' => $T3]], [['tx_hash' => $T2, 'height' => 900], ['tx_hash' => $T1, 'height' => 800]]),
 ]), ['X-BB-Unconfirmed-Reliable' => 'true']]);
@@ -75,28 +71,28 @@ assertEquals([$T2 => 900, $T1 => 800], $h[$PA]['confirmed'], 'Rows are keyed by 
 assertEquals([$T3], $h[$PA]['unconfirmed'], 'Unconfirmed txids kept');
 assertEquals('https://bananablocks.com/api/v1/bsv/main/addresses/history/all', $http->log[0]['url'], 'BananaBlocks URL');
 
-[$api, $http] = provRig(['fallback' => false, 'preferred' => 'bananablocks']);
+[$api, $http] = provRig(['bananablocks']);
 $http->route('POST', '/addresses/history/all', fn () => [200, '[]', ['X-BB-Unconfirmed-Reliable' => 'false']]);
 $e = provTemporary(fn () => $api->historyAll([$PA]));
 assertTrue($e !== null && str_contains($e->getMessage(), 'not reliable'), 'BananaBlocks with an unreliable mempool list is a failure, not an empty history');
 
-[$api, $http] = provRig(['fallback' => false, 'preferred' => 'bananablocks']);
+[$api, $http] = provRig(['bananablocks']);
 $http->route('POST', '/addresses/history/all', fn () => [200, json_encode([
     ['address' => $PA, 'unconfirmed' => ['result' => [], 'error' => ''], 'confirmed' => ['result' => null, 'error' => 'truncated']],
 ])]);
 assertTrue($api->historyAll([$PA])[$PA]['ok'] === false, 'BananaBlocks truncated entry is not ok');
 
-[$api, $http] = provRig(['fallback' => false, 'preferred' => 'bananablocks']);
+[$api, $http] = provRig(['bananablocks']);
 $http->route('POST', '/txs', fn () => [200, json_encode([['txid' => $T1, 'vout' => []], ['error' => 'not found', 'txid' => $T2]])]);
 assertEquals([$T1], array_keys($api->txDetails([$T1, $T2])), 'BananaBlocks error entries in /txs are skipped');
 
-[$api, $http] = provRig(['fallback' => false, 'preferred' => 'bananablocks']);
+[$api, $http] = provRig(['bananablocks']);
 $http->route('GET', '/chain/info', fn () => [200, '{"blocks":4242}']);
 assertEquals(4242, $api->tipHeight(), 'BananaBlocks tip from chain/info');
 
 // ---- Bitails normalisation ----
 $bitailsOnly = function (): array {
-    [$api, $http, $cache, $t, $logger] = provRig(['fallback' => true]);
+    [$api, $http, $cache, $t, $logger] = provRig();
     // WhatsOnChain and BananaBlocks are down.
     $http->route('POST', 'whatsonchain.com', fn () => [503, '']);
     $http->route('GET', 'whatsonchain.com', fn () => [503, '']);
@@ -173,7 +169,7 @@ assertEquals(777, $api->tipHeight(), 'Bitails tip from network/info');
 
 // ---- Fallback ----
 foreach ([['timeout', null], ['500', 500], ['429', 429], ['bad json', 200], ['404 on history', 404]] as [$label, $status]) {
-    [$api, $http] = provRig(['fallback' => true]);
+    [$api, $http] = provRig();
     $http->route('POST', $WOC, function () use ($status, $label) {
         if ($status === null) {
             throw new RuntimeException('timeout');
@@ -186,38 +182,32 @@ foreach ([['timeout', null], ['500', 500], ['429', 429], ['bad json', 200], ['40
     assertTrue($h[$PA]['source'] === 'bananablocks' && $h[$PA]['complete'], "WhatsOnChain {$label}: BananaBlocks answers the whole call");
 }
 
-[$api, $http] = provRig(['fallback' => true], 'key-one');
+[$api, $http] = provRig();
 $http->route('POST', $WOC, fn () => [401, '']);
 $http->route('POST', $BB, fn () => [200, json_encode([$wocHistory($PA, [], [])])]);
 $h = $api->historyAll([$PA]);
-assertTrue($h[$PA]['source'] === 'bananablocks', 'A refused WhatsOnChain key that is also refused without it falls back');
+assertTrue($h[$PA]['source'] === 'bananablocks', 'A refused request to WhatsOnChain falls back to BananaBlocks');
 
-[$api, $http] = provRig(['fallback' => false]);
-$http->route('POST', $WOC, fn () => [503, '']);
-$http->route('POST', $BB, fn () => [200, '[]']);
-$e = provTemporary(fn () => $api->historyAll([$PA]));
-assertTrue($e !== null && $http->count($BB) === 0 && $http->count('bitails') === 0, 'Fallback off: no other provider receives the addresses');
-
-[$api, $http] = provRig(['fallback' => true]);
+[$api, $http] = provRig();
 $http->route('POST', 'whatsonchain.com', fn () => [503, '']);
 $http->route('POST', 'bananablocks.com', fn () => [503, '']);
 $http->route('POST', 'bitails.io', fn () => [503, '']);
 $e = provTemporary(fn () => $api->historyAll([$PA]));
 assertTrue($e !== null && str_contains($e->getMessage(), 'No chain data provider answered'), 'All providers failed: a temporary error, never an empty history');
 
-[$api, $http] = provRig(['fallback' => true]);
+[$api, $http] = provRig();
 $http->route('POST', 'whatsonchain.com', fn () => [503, '', ['Retry-After' => 40]]);
 $http->route('POST', 'bananablocks.com', fn () => [503, '', ['Retry-After' => 12]]);
 $http->route('POST', 'bitails.io', fn () => [503, '', ['Retry-After' => 90]]);
 $e = provTemporary(fn () => $api->historyAll([$PA]));
 assertEquals(12, $e?->getRetryAfter(), 'All failed: the shortest retry time is reported');
 
-[$api, $http] = provRig(['fallback' => true]);
+[$api, $http] = provRig();
 $http->route('POST', 'whatsonchain.com', fn () => [200, json_encode([$wocHistory($PA, [], [['tx_hash' => $T1, 'height' => 5]]), ['address' => $PB, 'unconfirmed' => ['result' => null, 'error' => 'x'], 'confirmed' => ['result' => null, 'error' => '']]])]);
 $h = $api->historyAll([$PA, $PB]);
 assertTrue($h[$PB]['ok'] === false && $http->count('bananablocks') === 0, 'A failed address in a good answer is not asked again from another provider');
 
-[$api, $http, $cache, $t] = provRig(['fallback' => true]);
+[$api, $http, $cache, $t] = provRig();
 $http->route('POST', 'whatsonchain.com', fn () => [429, '']);
 $http->route('POST', 'bananablocks.com', fn () => [200, json_encode([$wocHistory($PA, [], [])])]);
 $api->historyAll([$PA]);
@@ -227,50 +217,28 @@ $api->historyAll([$PA]);
 assertEquals($before, $http->count('whatsonchain.com'), 'A provider in its cool-down is skipped without a request');
 assertEquals(2, $http->count('bananablocks.com'), 'The next provider answered both calls');
 
-// ---- Keys ----
-[$api, $http] = provRig(['fallback' => true, 'keys' => ['bananablocks' => 'bbkey', 'bitails' => 'btkey']], 'wockey');
+// ---- No keys ----
+[$api, $http] = provRig();
 $http->route('POST', 'whatsonchain.com', fn () => [503, '']);
 $http->route('POST', 'bananablocks.com', fn () => [503, '']);
 $http->route('POST', 'bitails.io', fn () => [201, '[]']);
 $api->historyAll([$PA]);
-$headers = [];
+assertEquals(3, count($http->log), 'The three services were asked in order');
 foreach ($http->log as $l) {
-    $headers[] = $l['options']['headers'];
+    assertEquals(['Accept' => 'application/json'], $l['options']['headers'], 'No call carries a key: ' . $l['url']);
 }
-assertEquals('wockey', $headers[0]['Authorization'] ?? null, 'WhatsOnChain key in Authorization');
-assertTrue(!isset($headers[0]['apikey']), 'The WhatsOnChain call does not carry the Bitails key');
-assertEquals('Bearer bbkey', $headers[1]['Authorization'] ?? null, 'BananaBlocks key as a Bearer token');
-assertEquals('btkey', $headers[2]['apikey'] ?? null, 'Bitails key in the apikey header');
-assertTrue(!isset($headers[2]['Authorization']), 'The Bitails call carries no Authorization header');
+assertTrue(str_contains($http->log[0]['url'], 'whatsonchain') && str_contains($http->log[1]['url'], 'bananablocks') && str_contains($http->log[2]['url'], 'bitails'), 'The order of the calls is WhatsOnChain, BananaBlocks, Bitails');
 
-[$api, $http] = provRig(['fallback' => true, 'preferred' => 'bananablocks', 'keys' => ['bananablocks' => 'bb_test_abc']]);
-$http->route('GET', 'bananablocks.com', fn () => [200, '{"blocks":9}']);
-$api->tipHeight();
-assertTrue(!isset($http->log[0]['options']['headers']['Authorization']), 'A bb_test_ key is not sent');
-
-[$api, $http] = provRig(['fallback' => true, 'preferred' => 'bananablocks', 'keys' => ['bananablocks' => 'none']]);
-$http->route('GET', 'bananablocks.com', fn () => [200, '{"blocks":9}']);
-$api->tipHeight();
-assertTrue(!isset($http->log[0]['options']['headers']['Authorization']), 'The value none removes the key');
-
-[$api, $http, $cache, $t, $logger] = provRig(['fallback' => true, 'preferred' => 'bananablocks', 'keys' => ['bananablocks' => 'badkey']]);
-$http->route('GET', 'bananablocks.com', function ($url, $options) {
-    return isset($options['headers']['Authorization']) ? [401, ''] : [200, '{"blocks":31}'];
-});
-assertEquals(31, $api->tipHeight(), 'A refused BananaBlocks key: repeated without the key');
-$t->now += 70;
-$api->tipHeight();
-$withKey = 0;
-foreach ($http->log as $l) {
-    if (isset($l['options']['headers']['Authorization'])) {
-        $withKey++;
-    }
-}
-assertEquals(1, $withKey, 'A refused key is not sent again');
-assertEquals(1, count($logger->lines), 'The refusal is logged once');
+[$api, $http, $cache, $t, $logger] = provRig();
+$http->route('POST', 'whatsonchain.com', fn () => [401, '']);
+$http->route('POST', 'bananablocks.com', fn () => [403, '']);
+$http->route('POST', 'bitails.io', fn () => [201, '[]']);
+$api->historyAll([$PA]);
+assertEquals(0, count($logger->lines), 'A refusal writes no line about a key');
+assertEquals(3, count($http->log), 'A refusal is not repeated without a key');
 
 // ---- Pacing ----
-[$api, $http, $cache, $t] = provRig(['fallback' => true]);
+[$api, $http, $cache, $t] = provRig();
 $http->route('POST', 'whatsonchain.com', fn () => [200, '[]']);
 $http->route('POST', 'bananablocks.com', fn () => [200, '[]']);
 $t->now = 1_800_000_000 - (1_800_000_000 % 60);
@@ -293,21 +261,21 @@ foreach ([
     ['429 with another body and Retry-After 1 cools down 60 seconds', 'error', ['Retry-After' => 1], 60],
     ['429 without a body or Retry-After cools down 60 seconds', '', [], 60],
 ] as [$label, $body, $headers, $seconds]) {
-    [$api, $http, $cache, $t] = provRig(['fallback' => false, 'preferred' => 'bananablocks']);
+    [$api, $http, $cache, $t] = provRig(['bananablocks']);
     $http->route('POST', 'bananablocks.com', fn () => [429, $body, $headers]);
     provTemporary(fn () => $api->txDetails([$T1]));
     $cool = $cache->getItem('bsv_gateway.bananablocks.cool');
     assertTrue($cool->isHit() && $cool->get() === $t->now + $seconds, 'BananaBlocks ' . $label);
 }
-[$api, $http, $cache, $t] = provRig(['fallback' => true, 'preferred' => 'bananablocks']);
+[$api, $http, $cache, $t] = provRig(['whatsonchain', 'bananablocks']);
 $http->route('POST', 'bananablocks.com', fn () => [429, $busy, ['Retry-After' => 5]]);
-$http->route('POST', 'whatsonchain.com', fn () => [200, '[]']);
+$http->route('POST', 'whatsonchain.com', fn () => [503, '']);
 provTemporary(fn () => $api->txDetails([$T1]));
 $t->now += 6;
 $before = $http->count('bananablocks.com');
 provTemporary(fn () => $api->txDetails([$T1]));
 assertEquals($before + 1, $http->count('bananablocks.com'), 'BananaBlocks is asked again once the "server busy" wait is over');
-[$api, $http, $cache, $t] = provRig(['fallback' => false]);
+[$api, $http, $cache, $t] = provRig(['whatsonchain']);
 $http->route('POST', 'whatsonchain.com', fn () => [429, '']);
 provTemporary(fn () => $api->txDetails([$T1]));
 assertEquals($t->now + 30, $cache->getItem('bsv_gateway.whatsonchain.cool')->get(), 'WhatsOnChain 429 cools down at least 30 seconds');
@@ -332,10 +300,10 @@ provTemporary(fn () => $api->txDetails([$T1]));
 assertEquals(1, $http->count('bitails.io'), 'Bitails: the day counter starts again at midnight UTC');
 
 // ---- Probe for the setup check ----
-[$api, $http] = provRig(['fallback' => false]);
+[$api, $http] = provRig(['whatsonchain']);
 $http->route('GET', 'bananablocks.com', fn () => [200, '{"blocks":12}']);
 assertEquals(12, $api->probe('bananablocks'), 'probe asks one named provider even when it is not in the list');
 $http->route('GET', 'bitails.io', fn () => [200, '{"blocks":13}']);
 assertEquals(13, $api->probe('bitails'), 'probe reads Bitails network/info');
-[$api] = provRig([], '', 'test');
+[$api] = provRig(null, 'test');
 assertTrue(provTemporary(fn () => $api->probe('bitails')) !== null, 'probe: Bitails is not available in Test Mode');

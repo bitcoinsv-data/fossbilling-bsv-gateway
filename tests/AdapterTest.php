@@ -11,38 +11,53 @@ $A = 'Payment_Adapter_Bitcoinsv';
 // getConfig
 $cfg = $A::getConfig();
 assertTrue($cfg['supports_one_time_payments'] && !$cfg['supports_subscriptions'] && $cfg['can_load_in_iframe'], 'Config flags');
-assertEquals(['xpub', 'start_index', 'min_confirmations', 'underpayment_tolerance_pct', 'chain_provider', 'chain_fallback', 'rate_source', 'rate_fallback', 'woc_api_key', 'bananablocks_api_key', 'bitails_api_key'], array_keys($cfg['form']), 'Config form fields (no quote secret)');
+assertEquals(['xpub', 'tpub', 'policy_speed', 'underpayment_tolerance_pct'], array_keys($cfg['form']), 'Config form fields: keys, speed, tolerance, nothing else');
 assertEquals('Bitcoinsv/bitcoinsv.png', $cfg['logo']['logo'], 'Logo path matches the folder and file');
-assertTrue($cfg['form']['xpub'][1]['secret'] === true && $cfg['form']['woc_api_key'][1]['secret'] === true && $cfg['form']['bananablocks_api_key'][1]['secret'] === true && $cfg['form']['bitails_api_key'][1]['secret'] === true, 'xpub and API keys are secret fields');
-assertTrue(!isset($cfg['form']['start_index'][1]['secret']) && !isset($cfg['form']['underpayment_tolerance_pct'][1]['secret']), 'Other fields are not secret');
-assertTrue(str_contains($cfg['form']['xpub'][1]['description'], '**Use an xpub from a wallet used only for this store.**'), 'xpub field tells to use a store-only wallet');
+assertTrue($cfg['form']['xpub'][1]['secret'] === true && $cfg['form']['tpub'][1]['secret'] === true, 'xpub and tpub are secret fields');
+assertTrue(!isset($cfg['form']['policy_speed'][1]['secret']) && !isset($cfg['form']['underpayment_tolerance_pct'][1]['secret']), 'Other fields are not secret');
 assertEquals('password', $cfg['form']['xpub'][0], 'xpub field is a password field');
+assertEquals('password', $cfg['form']['tpub'][0], 'tpub field is a password field');
+assertEquals('Account extended public key (xpub)', $cfg['form']['xpub'][1]['label'], 'xpub label');
+assertEquals('Test account extended public key (tpub)', $cfg['form']['tpub'][1]['label'], 'tpub label');
+assertEquals(['enabled' => true, 'test_mode' => false], $cfg['form']['xpub'][1]['required_when'], 'xpub is required when enabled and Test Mode is off');
+assertEquals(['enabled' => true, 'test_mode' => true], $cfg['form']['tpub'][1]['required_when'], 'tpub is required when enabled and Test Mode is on');
+assertEquals('Note: Never enter a seed phrase or private key, the Bitcoin SV (BSV) gateway never asks you to.', $cfg['form']['xpub'][1]['description'], 'xpub help is one sentence');
+assertTrue(!str_contains($cfg['form']['xpub'][1]['description'], 'store') && !str_contains($cfg['form']['xpub'][1]['description'], 'gap limit'), 'xpub help has no store-only or gap limit text');
+assertEquals('Policy Speed', $cfg['form']['policy_speed'][1]['label'], 'Speed label');
+assertEquals(['SPEED_MEDIUM' => 'Medium Speed', 'SPEED_HIGH' => 'High Speed', 'SPEED_LOW' => 'Low Speed', 'SPEED_LOWMEDIUM' => 'Low Medium Speed'], $cfg['form']['policy_speed'][1]['multiOptions'], 'Speed choices and values, the default first');
+assertEquals('Underpayment Tolerance (%)', $cfg['form']['underpayment_tolerance_pct'][1]['label'], 'Tolerance label');
+assertEquals('Percentage of invoice total by which an underpayment is still accepted (e.g. 2 = accept if paid ≥98%). Set to 0 to require exact amount.', $cfg['form']['underpayment_tolerance_pct'][1]['description'], 'Tolerance help');
+assertTrue(!str_contains(json_encode($cfg['form']), 'rate_source') && !str_contains(json_encode($cfg['form']), 'api_key') && !str_contains(json_encode($cfg['form']), 'start_index') && !str_contains(json_encode($cfg['form']), 'chain_'), 'No rate source, key, start index or data service setting');
 
 // Constructor checks
 $ok = ['xpub' => Rig::XPUB];
+$tpubKey = 'tpubD8eQVK4Kdxg3gHrF62jGP7dKVCoYiEB8dFSpuTawkL5YxTus5j5pf83vaKnii4bc6v2NVEy81P2gYrJczYne3QNNwMTS53p5uzDyHvnw2jm';
 assertThrows(fn () => new $A([]), 'not fully configured', 'Missing xpub', 4001);
 assertThrows(fn () => new $A(['xpub' => 'xprv9uHRZZhk6KAJC1avXpDAp4MDc3sQKNxDiPvvkX8Br5ngLNv1TxvUxt4cV1rGL5hj6KCesnDYUhd7oWgT11eZG7XnxHrnYeSvkzY7d2bhkJ7']), 'Never paste an extended private key', 'xprv refused');
-assertThrows(fn () => new $A($ok + ['test_mode' => 1]), 'Invalid extended public key version', 'xpub with Test Mode refused');
-assertThrows(fn () => new $A(['xpub' => 'tpubD8eQVK4Kdxg3gHrF62jGP7dKVCoYiEB8dFSpuTawkL5YxTus5j5pf83vaKnii4bc6v2NVEy81P2gYrJczYne3QNNwMTS53p5uzDyHvnw2jm']), 'Invalid extended public key version', 'tpub without Test Mode refused');
-new $A(['xpub' => 'tpubD8eQVK4Kdxg3gHrF62jGP7dKVCoYiEB8dFSpuTawkL5YxTus5j5pf83vaKnii4bc6v2NVEy81P2gYrJczYne3QNNwMTS53p5uzDyHvnw2jm', 'test_mode' => 1]);
-assertTrue(true, 'tpub with Test Mode accepted');
-foreach (['-1', '2147483648', 'abc', '1.5', '12345678901'] as $bad) {
-    assertThrows(fn () => new $A($ok + ['start_index' => $bad]), 'start index must be a whole number', "Start index {$bad} refused", 4002);
+assertThrows(fn () => new $A($ok + ['test_mode' => 1]), 'Test account extended public key (tpub)', 'Test Mode without a tpub refused, the xpub is not used', 4001);
+assertThrows(fn () => new $A(['xpub' => $tpubKey]), 'Invalid extended public key version', 'tpub in the xpub field refused');
+assertThrows(fn () => new $A(['tpub' => Rig::XPUB, 'test_mode' => 1]), 'Invalid extended public key version', 'xpub in the tpub field refused');
+$testAdapter = new $A(['tpub' => $tpubKey, 'test_mode' => 1]);
+assertTrue($testAdapter instanceof $A, 'tpub with Test Mode accepted');
+assertEquals($tpubKey, callPrivate($testAdapter, 'xpub'), 'Test Mode uses the tpub field');
+assertEquals(Rig::XPUB, callPrivate(new $A($ok + ['tpub' => $tpubKey]), 'xpub'), 'Live mode uses the xpub field');
+$legacy = new $A($ok + ['start_index' => '999', 'chain_provider' => 'bananablocks', 'chain_fallback' => '0', 'woc_api_key' => 'k', 'bananablocks_api_key' => 'k', 'bitails_api_key' => 'k', 'rate_source' => 'whatsonchain', 'rate_fallback' => 'coingecko', 'min_confirmations' => '0']);
+assertEquals(1, getPrivate($legacy, 'minConfirmations'), 'Settings saved by 1.0.4 and removed since are ignored');
+foreach (['-1', '101', 'abc', '-0.5', '100.1'] as $bad) {
+    assertThrows(fn () => new $A($ok + ['underpayment_tolerance_pct' => $bad]), 'The underpayment tolerance must be a number from 0 to 100.', "Tolerance {$bad} refused", 4003);
 }
-new $A($ok + ['start_index' => '2147483647']);
-new $A($ok + ['start_index' => '']);
-assertTrue(true, 'Start index limits and blank accepted');
-foreach (['6', 'abc', '-0.5', '5.1'] as $bad) {
-    assertThrows(fn () => new $A($ok + ['underpayment_tolerance_pct' => $bad]), 'payment tolerance must be a number from 0 to 5', "Tolerance {$bad} refused", 4003);
-}
-foreach (['0', '5', '1.5', ''] as $good) {
+foreach (['0', '5', '100', '1.5', ''] as $good) {
     new $A($ok + ['underpayment_tolerance_pct' => $good]);
 }
-assertTrue(true, 'Tolerance 0, 5, 1.5 and blank accepted');
-assertThrows(fn () => new $A($ok + ['min_confirmations' => '2']), 'Required confirmations must be 0 or 1', 'Confirmations 2 refused', 4004);
-new $A($ok + ['min_confirmations' => 0]);
-new $A($ok + ['min_confirmations' => '1']);
-assertTrue(true, 'Confirmations 0 and 1 accepted');
+assertTrue(true, 'Tolerance 0, 5, 100, 1.5 and blank accepted');
+assertEquals(0.0, getPrivate(new $A($ok), 'tolerancePct'), 'A blank tolerance means 0');
+assertEquals(0.0, getPrivate(new $A($ok + ['underpayment_tolerance_pct' => '  ']), 'tolerancePct'), 'A tolerance of spaces means 0');
+assertEquals(2.0, getPrivate(new $A($ok + ['underpayment_tolerance_pct' => '2']), 'tolerancePct'), 'A saved tolerance is kept');
+assertThrows(fn () => new $A($ok + ['policy_speed' => 'SPEED_FAST']), 'Required confirmations must be 0, 1, 2 or 6.', 'Unknown speed refused', 4004);
+assertThrows(fn () => new $A($ok + ['policy_speed' => '2']), 'Required confirmations must be 0, 1, 2 or 6.', 'A plain number is not a speed', 4004);
+foreach (['' => 1, 'SPEED_MEDIUM' => 1, 'SPEED_HIGH' => 0, 'SPEED_LOWMEDIUM' => 2, 'SPEED_LOW' => 6] as $speed => $count) {
+    assertEquals($count, getPrivate(new $A($ok + ['policy_speed' => $speed]), 'minConfirmations'), "Speed '{$speed}' needs {$count} confirmations");
+}
 $legacy = new $A($ok + ['quote_secret' => 'old-value']);
 assertTrue($legacy instanceof $A, 'An old quote_secret setting is ignored');
 
@@ -55,43 +70,79 @@ $html = $rig->html(1);
 assertTrue(str_contains($html, 'This invoice is already paid.') && $rig->http->log === [], 'Paid invoice: message, no API call');
 assertTrue(str_contains($rig->html(2), 'This invoice can no longer be paid.') && $rig->http->log === [] && $rig->store->invoices === [], 'Canceled invoice: message, no API call, no address');
 assertThrows(fn () => $rig->adapter->getHtml(null, 1, true), 'do not support subscriptions', 'Subscriptions refused', 7304);
-assertThrows(fn () => $rig->html(3), 'greater than zero', 'Zero total refused', 7305);
+$zero = $rig->html(3);
+assertTrue(str_contains($zero, 'This invoice is not awaiting payment.') && $rig->http->log === [] && $rig->store->invoices === [], 'Zero total: a plain message, no API call, no address');
+assertTrue(!str_contains($zero, 'bsv-pay-details" ') || str_contains($zero, 'id="bsv-pay-details" hidden'), 'Zero total: no payment details');
+assertEquals(0, (int) $rig->pageData($zero)['retry_in'], 'Zero total: no retry');
+assertEquals('unavailable', $rig->pageData($zero)['state'], 'Zero total: no address and no QR');
 
 // getHtml: unpaid, first address
-$rig = new Rig(['start_index' => '5']);
+$rig = new Rig();
 $rig->invoice(10);
 $rig->invoice(11);
 $html = $rig->html(10);
 $row = $rig->row(10);
-$expected5 = Payment_Adapter_Bitcoinsv::deriveAddressFromXpub(Rig::XPUB, 0, 5, false);
-assertEquals(5, (int) $row['addr_index'], 'First invoice gets the start index');
-assertEquals($expected5, $row['address'], 'First invoice address is m/0/5');
+$expected0 = Payment_Adapter_Bitcoinsv::deriveAddressFromXpub(Rig::XPUB, 0, 0, false);
+assertEquals(0, (int) $row['addr_index'], 'First invoice gets the first index');
+assertEquals($expected0, $row['address'], 'First invoice address is m/0/0');
 $view = $rig->pageData($html);
 assertEquals('waiting', $view['state'], 'Page state is waiting');
-assertEquals($expected5, $view['address'], 'Page shows the address');
-assertEquals('0.71428571', $view['quote_bsv'], 'Quote is 10.00 USD at 14.00');
-assertEquals('bitcoin:' . $expected5 . '?sv&amount=0.71428571', $view['uri'], 'Wallet link');
-assertTrue(str_contains($html, '<svg') && str_contains($html, $expected5), 'Page has an inline QR image and the address');
+assertEquals($expected0, $view['address'], 'Page shows the address');
+assertEquals('0.71428572', $view['quote_bsv'], 'Quote is 10.00 USD at 14.00');
+assertEquals('bitcoin:' . $expected0 . '?sv&amount=0.71428572', $view['uri'], 'Wallet link');
+assertTrue(str_contains($html, '<svg') && str_contains($html, $expected0), 'Page has an inline QR image and the address');
 assertTrue(!str_contains($html, 'api.qrserver') && !str_contains($html, 'chart.googleapis'), 'No outside QR service');
 assertEquals('open', $row['state'], 'Row is open after the baseline');
 assertEquals(977800, (int) $row['issued_height'], 'Baseline height stored');
+assertEquals(1, $rig->http->count('/addresses/history/all'), 'The history read to choose the address also sets the baseline');
 $html2 = $rig->html(10);
-assertEquals(5, (int) $rig->row(10)['addr_index'], 'The same invoice keeps its address');
+assertEquals(0, (int) $rig->row(10)['addr_index'], 'The same invoice keeps its address');
 $rig->html(11);
-assertEquals(6, (int) $rig->row(11)['addr_index'], 'Next invoice gets the next index');
-assertEquals(1, $rig->http->count('bananablocks.com/api/v1/exchangerate'), 'One rate call serves both invoices (cache)');
+assertEquals(1, (int) $rig->row(11)['addr_index'], 'Next invoice gets the next index');
+assertEquals(1, $rig->http->count('coingecko.com'), 'One rate call serves both invoices (cache)');
+assertEquals(0, $rig->http->count('bananablocks.com/api/v1/exchangerate'), 'BananaBlocks is asked for a price only when CoinGecko gives none');
 
-// A lower start index later is ignored; a new xpub starts again at its own offset
-$rig2 = new Rig(['start_index' => '3']);
-$rig2->store = $rig->store;
-setPrivate($rig2->adapter, 'store', $rig->store);
-$rig2->db = $rig->db;
-$rig2->di['db'] = $rig->db;
-$rig->invoice(12);
-$rig2->invoice(12);
-$rig2->adapter->setDi($rig2->di);
-$rig2->html(12);
-assertEquals(7, (int) $rig->store->findInvoiceRow(3, 12)['addr_index'], 'Lowering the start index does not reuse an index');
+// Addresses that already have history are skipped and never shown
+$rig = new Rig();
+$a1 = Payment_Adapter_Bitcoinsv::deriveAddressFromXpub(Rig::XPUB, 0, 1, false);
+$a2 = Payment_Adapter_Bitcoinsv::deriveAddressFromXpub(Rig::XPUB, 0, 2, false);
+$rig->chain->addTx([[Rig::ADDR0, 5000]], 977000);
+$rig->chain->addTx([[$a1, 5000]], null);
+$rig->invoice(13);
+$rig->invoice(14);
+$html = $rig->html(13);
+assertEquals(2, (int) $rig->row(13)['addr_index'], 'A confirmed and an unconfirmed used address are skipped');
+assertTrue(str_contains($html, $a2) && !str_contains($html, Rig::ADDR0) && !str_contains($html, $a1), 'Only the unused address is shown');
+assertEquals(3, $rig->http->count('/addresses/history/all') + 2, 'One history call chooses the address');
+$rig->html(14);
+assertEquals(3, (int) $rig->row(14)['addr_index'], 'The next invoice continues after the issued index');
+$rig->chain->addTx([[Payment_Adapter_Bitcoinsv::deriveAddressFromXpub(Rig::XPUB, 0, 4, false), 700]], 977100);
+$rig->invoice(15);
+$rig->html(15);
+assertEquals(5, (int) $rig->row(15)['addr_index'], 'An address used by a payment outside the gateway is skipped');
+
+// A wallet with many used addresses is passed over a few tries
+$rig = new Rig();
+for ($i = 0; $i < 35; $i++) {
+    $rig->chain->addTx([[Payment_Adapter_Bitcoinsv::deriveAddressFromXpub(Rig::XPUB, 0, $i, false), 1000]], 977000);
+}
+$rig->invoice(16);
+$view = $rig->pageData($rig->html(16));
+assertTrue($view['state'] === 'not_ready' && $view['address'] === null && $rig->row(16) === null, 'More than 30 used addresses in a row: no address yet, no row');
+$view = $rig->pageData($rig->html(16));
+assertEquals(35, (int) $rig->row(16)['addr_index'], 'The next try goes on where the last one stopped');
+assertEquals('waiting', $view['state'], 'The address after the used ones is shown');
+
+// The history of the next address cannot be read: no address, no row, the page waits
+$rig = new Rig();
+$rig->invoice(17);
+$rig->chain->failNext('history', '503');
+$html = $rig->html(17);
+$view = $rig->pageData($html);
+assertTrue($view['state'] === 'not_ready' && $view['msg'] === 'not_ready_chain' && $view['address'] === null && !str_contains($html, Rig::ADDR0), 'History unreadable: not ready, no address in the page');
+assertEquals(null, $rig->row(17), 'No row is written');
+$html = $rig->html(17);
+assertTrue(str_contains($html, Rig::ADDR0) && $rig->pageData($html)['state'] === 'waiting', 'When the history can be read the address is shown');
 
 // Page: allocation lock busy, baseline failure
 $rig = new Rig();
@@ -104,10 +155,10 @@ assertTrue(!str_contains($html, Rig::ADDR0), 'No address in the page when the lo
 
 $rig = new Rig();
 $rig->invoice(21);
-$rig->chain->failNext('history', '503');
+$rig->chain->failNext('chain', '503');
 $html = $rig->html(21);
 $view = $rig->pageData($html);
-assertTrue($view['state'] === 'not_ready' && $view['msg'] === 'not_ready_chain' && !str_contains($html, Rig::ADDR0), 'WhatsOnChain down at the baseline: not ready, no address in the page');
+assertTrue($view['state'] === 'not_ready' && $view['msg'] === 'not_ready_chain' && !str_contains($html, Rig::ADDR0), 'No chain height at the baseline: not ready, no address in the page');
 assertEquals('new', $rig->row(21)['state'], 'Row waits in state new');
 assertEquals(1, (int) $rig->row(21)['check_errors'], 'Error counted');
 $rig->advance(31);
@@ -128,10 +179,14 @@ assertEquals(null, $rig->row(22)['quote_sats'], 'No quote without a rate');
 $rig = new Rig();
 $rig->invoice(30);
 $html = $rig->html(30);
-foreach (['id="bsv-pay"', 'id="bsv-pay-data"', 'credentials: \'omit\'', 'class="card"', 'alert alert-warning', 'Send only Bitcoin SV (BSV) to this address. Do not send BTC or BCH.', 'role="status"'] as $needle) {
+foreach (['id="bsv-pay"', 'id="bsv-pay-data"', 'credentials: \'omit\'', 'class="card"', 'role="status"'] as $needle) {
     assertTrue(str_contains($html, $needle), "Page contains: {$needle}");
 }
 assertTrue(!str_contains($html, 'api.whatsonchain.com') && !str_contains($html, 'api.coingecko.com'), 'The browser never calls a data API');
+assertTrue(!str_contains($html, 'Do not send BTC or BCH') && !str_contains($html, 'bsv-pay-warning'), 'No wrong-coin warning on the card');
+assertTrue(!str_contains($html, 'bsv-pay-check') && !str_contains($html, 'Check again') && !str_contains($html, "poll('check')"), 'No Check again button');
+assertTrue(str_contains($html, 'Invoice #00030'), 'The card shows the invoice number');
+assertTrue(!str_contains($html, 'taking longer than usual'), 'No delayed text on the card');
 $data = $rig->pageData($html);
 assertEquals('/api/guest/bitcoinsv/payment_status', $data['poll'], 'The page polls the guest API of the companion module');
 assertTrue($data['poll_body']['gateway_id'] === 3 && $data['poll_body']['invoice_id'] === 30 && strlen($data['poll_body']['token']) === 32, 'The poll body carries gateway, invoice and token');
@@ -173,17 +228,15 @@ $rig->poll(50);
 $rig->poll(50);
 assertEquals($before + 1, $rig->http->count('/addresses/history/all'), 'Repeated polls make one history call per 20 seconds');
 $rig->advance(1);
+$rig->advance(20);
 $rig->poll(50, ['bsv_action' => 'check']);
-assertEquals($before + 1, $rig->http->count('/addresses/history/all'), 'Check again within 5 seconds of a check is ignored');
-$rig->advance(6);
-$rig->poll(50, ['bsv_action' => 'check']);
-assertEquals($before + 2, $rig->http->count('/addresses/history/all'), 'Check again after 5 seconds makes a call');
+assertEquals($before + 2, $rig->http->count('/addresses/history/all'), 'The check action no longer exists: it is a plain poll');
 
 $rig = new Rig();
 $rig->invoice(51);
 $rig->html(51);
 $rig->invoice(52, 10.0, ['status' => 'paid']);
-$txid = $rig->pay($rig->row(51)['address'], 71_428_571, true);
+$txid = $rig->pay($rig->row(51)['address'], 71_428_572, true);
 $r = $rig->poll(51, ['txid' => $txid, 'txn_id' => $txid, 'sats' => 1, 'ts' => 1, 'sig' => 'x', 'status' => 'paid']);
 assertEquals('waiting', $r['state'], 'Browser txid, sats and status parameters change nothing');
 assertEquals(0, $rig->store->countTransactionCredits(1), 'No credit from browser parameters');
@@ -208,7 +261,6 @@ $rig->advance(61);
 $rig->recheck();
 assertEquals($calls + 2, $rig->http->count('/addresses/history/all'), 'After 60 seconds the next batch runs');
 assertEquals([], array_keys($rig->db->models['Transaction'] ?? []), 'The cron pass creates no transaction row');
-assertTrue($rig->cache->getItem('bsv_gateway.cron.3')->isHit(), 'The batch notes that a cron job is running');
 $calls = $rig->http->count('/addresses/history/all');
 $rig->advance(100);
 $e = $rig->run(['gateway_id' => 3, 'invoice_id' => 60], '{"action":"recheck"}');
@@ -219,22 +271,18 @@ assertEquals([], array_keys($rig->db->models['Transaction'] ?? []), 'The stray c
 $rig = new Rig();
 $rig->invoice(70);
 $rig->html(70);
-$txid = $rig->pay($rig->row(70)['address'], 71_428_571, false);
+$txid = $rig->pay($rig->row(70)['address'], 71_428_572, false);
 $rig->advance(21);
 $rig->recheck();
 $rig->advance(21);
 $r = $rig->poll(70);
 assertEquals('seen', $r['state'], 'Unconfirmed payment: seen');
-assertEquals('seen_open', $r['msg'], 'One recheck call is not enough to say that a cron job runs');
-$rig->advance(300);
-$rig->recheck();
-$rig->advance(21);
-$r = $rig->poll(70);
-assertEquals('seen_cron', $r['msg'], 'Two recheck calls 5 minutes apart: the page says it can be closed');
+assertEquals('seen', $r['msg'], 'The page says it can be closed whatever the cron job did');
 $rig->advance(1000);
 $r = $rig->poll(70);
-assertEquals('seen_open', $r['msg'], 'No recheck call for 15 minutes: the page asks to keep it open');
-assertEquals('0.71428571', $r['received_bsv'], 'Received amount shown');
+assertEquals('seen', $r['msg'], 'No recheck call for 15 minutes: same text');
+assertEquals($txid, $r['txid'], 'The view carries the transaction id');
+assertEquals('0.71428572', $r['received_bsv'], 'Received amount shown');
 assertTrue($r['address'] !== null && $r['qr'] !== null, 'Seen view still carries address and QR data');
 
 // Poll answers carry the QR bits, matching the server QR
@@ -292,9 +340,10 @@ $attrOf = static function (string $html): string {
 };
 
 $rig = new Rig();
+$rig->cgRate = false;
 $rig->invoice(70);
 $html = $rig->html(70);
-assertEquals('bananablocks', $rig->row(70)['quote_source'], 'A new quote stores BananaBlocks as its source');
+assertEquals('bananablocks', $rig->row(70)['quote_source'], 'CoinGecko gives no price: a new quote stores BananaBlocks as its source');
 $attr = $attrOf($html);
 assertTrue($attr !== '' && str_contains($attr, ' hidden') && str_contains($attr, 'display:none'), 'BananaBlocks source: the attribution element is present but hidden');
 assertEquals(1, substr_count($attr, 'style='), 'The hidden attribution element has one style attribute');
@@ -302,10 +351,9 @@ assertEquals(null, $rig->pageData($html)['powered_by'], 'BananaBlocks source: po
 assertEquals(1, substr_count($html, 'id="bsv-pay-attr"'), 'One attribution element only');
 
 $rig = new Rig();
-$rig->bbRate = false;
 $rig->invoice(71);
 $html = $rig->html(71);
-assertEquals('coingecko', $rig->row(71)['quote_source'], 'A new quote from CoinGecko stores coingecko as its source');
+assertEquals('coingecko', $rig->row(71)['quote_source'], 'A new quote stores CoinGecko as its source, the first one asked');
 $attr = $attrOf($html);
 assertTrue($attr !== '' && !str_contains($attr, 'hidden') && !str_contains($attr, 'display:none'), 'CoinGecko source: the attribution is visible');
 assertTrue(str_contains($attr, 'Powered by <a href="https://www.coingecko.com"') && str_contains($attr, '>CoinGecko</a>'), 'The attribution reads Powered by CoinGecko and links to coingecko.com');
@@ -337,5 +385,17 @@ assertEquals('coingecko', $rig->row(72)['quote_source'], 'A currency BananaBlock
 assertTrue(str_contains($html, Rig::ADDR0) && !str_contains($attrOf($html), 'hidden'), 'CHF with a CoinGecko price: address and attribution shown');
 
 // The schema key moved to v3 so that a shop that updates adds quote_source
-assertTrue(str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), 'bsv_gateway.schema.v4') && !str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), 'bsv_gateway.schema.v3'), 'The schema cache key is v4');
+assertTrue(str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), 'bsv_gateway.schema.v5') && !str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), 'bsv_gateway.schema.v3'), 'The schema cache key is v5');
 assertTrue(str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), 'ADD COLUMN `quote_source` VARCHAR(20) NULL AFTER `quote_rate`'), 'The migration adds quote_source');
+
+// ---- The card: invoice number, page checking ----------------------------------------------------------------------------
+$rig = new Rig();
+$rig->invoice(31, 10.0, ['serie' => 'BSV-', 'nr' => 7]);
+assertTrue(str_contains($rig->html(31), 'id="bsv-pay-invoice">Invoice #BSV-00007</div>'), 'The invoice number has the series and 5 digits, as FOSSBilling shows it');
+$rig->invoice(32, 10.0, ['status' => 'paid', 'serie' => 'INV', 'nr' => 123]);
+assertTrue(str_contains($rig->html(32), 'Invoice #INV00123'), 'The invoice number shows in every state');
+$script = callPrivate(Payment_Adapter_Bitcoinsv::class, 'script');
+assertTrue(str_contains($script, '86400000') && !str_contains($script, '3600000'), 'The page stops checking after 24 hours');
+assertTrue(str_contains($script, 'if (failures >= 3) { setConn(L.offline); }') && str_contains($script, 'schedule(30);'), 'The connection line shows from the third failure and the retry is every 30 seconds with no limit');
+assertTrue(!str_contains($script, '[30, 60, 120, 120, 120]') && !str_contains($script, 'failures >= 5'), 'No growing retry steps and no stop after failures');
+assertTrue(str_contains($script, "setConn('');"), 'A good answer clears the connection line');

@@ -27,8 +27,7 @@ for ($i = 0; $i < $zip->numFiles; $i++) {
 assertEquals([
     'manifest.json', 'Bitcoinsv.php', 'bitcoinsv.png', 'icon.png', 'LICENSE', 'README.md', 'CHANGELOG.md',
     'module/manifest.json', 'module/Service.php', 'module/Api/Guest.php', 'module/Api/Admin.php',
-    'module/templates/email/mod_bitcoinsv_payment_alert.html.twig',
-], $names, 'ZIP has exactly the root files, the four module files and the staff email template, in order, exact case');
+], $names, 'ZIP has exactly the root files, the four module files, in order, exact case');
 
 $manifest = json_decode((string) $zip->getFromName('manifest.json'), true);
 assertEquals('payment-gateway', $manifest['type'], 'Manifest type');
@@ -38,7 +37,11 @@ assertTrue(strlen($manifest['description']) > 0 && strlen($manifest['description
 assertEquals('>=0.8.9 <0.9.0', $manifest['requires']['fossbilling'], 'Manifest requires FOSSBilling 0.8.9 to 0.8.x');
 assertEquals('Apache-2.0', $manifest['license'], 'Manifest license');
 assertEquals('>=8.3', $manifest['requires']['php'], 'Manifest requires PHP 8.3');
-assertTrue(!isset($manifest['homepage_url']), 'Manifest has no homepage_url');
+assertEquals('https://github.com/bitcoinsv-data/fossbilling-bsv-gateway', $manifest['homepage_url'], 'Manifest points homepage_url at the repository');
+assertEquals('Accept Bitcoin SV (BSV) payments on FOSSBilling invoices, straight into your own wallet.', $manifest['description'], 'Directory description');
+assertEquals('1.1.0', $manifest['version'], 'Version 1.1.0');
+$composer = json_decode((string) file_get_contents(dirname(__DIR__) . '/composer.json'), true);
+assertEquals($manifest['description'], $composer['description'], 'composer.json carries the same description');
 $moduleManifest = json_decode((string) $zip->getFromName('module/manifest.json'), true);
 assertTrue($moduleManifest['id'] === 'bitcoinsv' && $moduleManifest['type'] === 'mod' && $moduleManifest['version'] === $manifest['version'], 'Module manifest: id, type mod, same version as the gateway');
 
@@ -60,7 +63,7 @@ assertEquals('48px', Payment_Adapter_Bitcoinsv::getConfig()['logo']['width'], 'T
 
 // The version of the first CHANGELOG heading is the manifest version
 $changelog = (string) $zip->getFromName('CHANGELOG.md');
-assertTrue(preg_match('/^## (\d+\.\d+\.\d+) \(\d{4}-\d{2}-\d{2}\)$/m', $changelog, $heading) === 1 && $heading[1] === $manifest['version'], 'The manifest version equals the version of the first CHANGELOG heading');
+assertTrue(preg_match('/^## (\d+\.\d+\.\d+)( \(\d{4}-\d{2}-\d{2}\))?$/m', $changelog, $heading) === 1 && $heading[1] === $manifest['version'], 'The manifest version equals the version of the first CHANGELOG heading');
 
 // The removed rate source appears in no shipped file
 foreach ($names as $name) {
@@ -77,7 +80,7 @@ foreach (['manifest.json', 'bitcoinsv.png', 'icon.png', 'LICENSE', 'README.md', 
     copy($root . '/' . $f, $copy . '/' . $f);
 }
 mkdir($copy . '/module/Api', 0775, true);
-foreach (['manifest.json', 'Service.php', 'Api/Guest.php', 'Api/Admin.php', 'templates/email/mod_bitcoinsv_payment_alert.html.twig'] as $f) {
+foreach (['manifest.json', 'Service.php', 'Api/Guest.php', 'Api/Admin.php'] as $f) {
     if (!is_dir(dirname($copy . '/module/' . $f))) {
         mkdir(dirname($copy . '/module/' . $f), 0775, true);
     }
@@ -95,7 +98,7 @@ foreach (['manifest.json', 'Bitcoinsv.php', 'bitcoinsv.png', 'icon.png', 'LICENS
     copy($root . '/' . $f, $crlf . '/' . $f);
 }
 mkdir($crlf . '/module/Api', 0775, true);
-foreach (['manifest.json', 'Service.php', 'Api/Guest.php', 'Api/Admin.php', 'templates/email/mod_bitcoinsv_payment_alert.html.twig'] as $f) {
+foreach (['manifest.json', 'Service.php', 'Api/Guest.php', 'Api/Admin.php'] as $f) {
     if (!is_dir(dirname($crlf . '/module/' . $f))) {
         mkdir(dirname($crlf . '/module/' . $f), 0775, true);
     }
