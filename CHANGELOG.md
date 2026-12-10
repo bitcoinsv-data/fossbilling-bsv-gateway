@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.2.0 (2026-12-10)
+
+- High Speed is removed, as in BTCPay Server. A saved High Speed now works as Medium Speed: a payment is marked paid after 1 confirmation, also a payment that was waiting when you updated. The setting shows Medium Speed.
+- A payment counts as on time unless the gateway had already checked the address after the price ran out without finding it. A cron gap or a data service outage no longer makes a payment late. The 5-minute grace period is removed.
+- After the price ran out, payments made in time and payments made after it are added up. When the total reaches the amount, the invoice is recorded as paid late; otherwise as paid partial. A late top-up on a short invoice says which case applies.
+- The payment page sets a new price by itself when the countdown ends and no payment was found. The Get a new price button is removed. When no new price is possible, the page shows Invoice Expired with a way back to the shop.
+- A full payment made in time that has no confirmation 24 hours after the price ran out is marked Invalid and leaves the invoice unpaid.
+- A payment is judged against the BSV amount it was sent for, also when the invoice currency changed after the payment.
+- Money that arrives after the invoice was paid and then leaves the chain is recorded with the amount 0 and an invoice note, and is added to the balance if it comes back.
+- The limit of 200 payments per address is removed.
+- The payment page has an ADDRESS / WITH AMOUNT switch for the QR code.
+- The payment page shows a Contact us link to your company email when one is set.
+- The payment page says View invoice instead of Continue, and Invoice Expired or Payment received, amount was short instead of Price expired. After a part payment it asks for the BSV still due.
+- Amounts on the payment page use the decimals of the currency.
+- The CoinGecko credit moves from the payment page to the gateway settings page.
+- The transaction note shows the exchange rate, its source and time, and the confirmations of each payment.
+- Prices for all currencies come from one CoinGecko request.
+- Test Setup shows a Tables line. The exchange rate line is now called Price feed.
+- Log lines are written every time, not once an hour. A failed module copy logs the manual copy step.
+- The texts for 0 confirmations are removed.
+- A subscription invoice shows the normal payment page. A missing GMP extension shows on the gateway settings page.
+
 ## 1.1.0 (2026-12-08)
 
 - The settings screen has four fields: the account xpub, a separate tpub for Test Mode, Policy Speed and Underpayment Tolerance (%). Enable Test Mode picks the tpub field. The tpub is no longer read from the xpub field.

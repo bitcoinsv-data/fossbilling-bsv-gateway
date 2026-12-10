@@ -316,7 +316,7 @@ $r = pollLater($rig, 20, 1200);
 assertTrue($r['state'] === 'closed' && $r['outcome'] === 'short' && $r['address'] === null && $r['uri'] === null, 'Short at the deadline: the page shows no address and carries the short outcome');
 assertEquals('closed_short', $r['msg'], 'Short at the deadline: the closed text for a short payment');
 $html = $rig->html(20);
-assertTrue(str_contains($html, 'Price expired') && str_contains($html, 'Your previous crypto payment was below the required amount and did not settle this invoice. Contact the merchant regarding the earlier payment.') && str_contains($html, 'Txn ID: '), 'Short at the deadline: the card shows the banner text and the Txn ID line');
+assertTrue(str_contains($html, 'Payment received, amount was short') && !str_contains($html, 'Price expired') && str_contains($html, 'Your previous crypto payment was below the required amount and did not settle this invoice. Contact the merchant regarding the earlier payment.') && str_contains($html, 'Txn ID: '), 'Short at the deadline: the card shows the banner text and the Txn ID line');
 assertTrue($r['can_requote'] === false && $r['deadline'] === null && $r['qr'] === null, 'Short at the deadline: no new price button, no countdown, no QR');
 assertEquals('review', $rig->row(20)['state'], 'The row goes to review');
 assertEquals('short', $rig->row(20)['outcome'], 'The outcome is stored');
@@ -353,7 +353,7 @@ assertEquals($calls, $rig->http->count('/addresses/history/all'), 'Expired rows 
 $r = $rig->poll(120);
 assertEquals('expired', $r['state'], 'A poll reopens an expired row');
 
-// ---- Output cap ---------------------------------------------------------------------------------------------
+// ---- No cap on the outputs of an address ------------------------------------------------------------------------
 $rig = new Rig();
 $a = openInvoice($rig, 21);
 $rowId = (int) $rig->row(21)['id'];
@@ -363,22 +363,27 @@ for ($i = 0; $i < 200; $i++) {
 }
 $rig->pay($a, Q_SATS, true);
 pollLater($rig, 21);
-assertEquals('review', $rig->row(21)['state'], 'More than 200 outputs: review');
-assertEquals(0, creditsOf($rig), 'No credit when the cap is hit');
+assertEquals('paid', $rig->row(21)['state'], 'More than 200 outputs on the address: the payment is recorded and settles');
+assertEquals(1, creditsOf($rig), 'One credit');
+assertTrue(array_filter($rig->logger->lines, static fn (string $l): bool => str_contains($l, 'more than 200 outputs')) === [], 'No log line about the number of outputs');
 
 // ---- A payment first seen after the price ran out is Paid late ------------------------------------------------
 $late = 'Paid late: full payment arrived after the price expired. The invoice stays unpaid until you take action.';
 $rig = new Rig();
 $a = openInvoice($rig, 22);
 $quoteAt = (int) $rig->row(22)['quote_at'];
-$rig->advance(3000);
+$rig->advance(1000);
+$rig->recheck();
+$checkedAt = $rig->now;
+assertTrue((int) $rig->row(22)['last_check_ok_at'] > $quoteAt + 900, 'Setup: the address was checked after the price ran out, nothing found');
+$rig->advance(2000);
 $tx = $rig->chain->addTx([[$a, Q_SATS]], null, $rig->now);
 $rig->chain->tip++;
 $rig->chain->confirm($tx, $rig->chain->tip, $quoteAt + 2400);
 $rig->cache->deleteItem('bsv_gateway.tip.main');
 $rig->recheck();
 $out = array_values($rig->store->outputs)[0];
-assertTrue(abs((int) $out['prev_check_at'] - $quoteAt) <= 2, 'Previous check is the baseline time, before the deadline');
+assertEquals($checkedAt, (int) $out['prev_check_at'], 'Previous check is the one after the deadline');
 assertEquals('review', $rig->row(22)['state'], 'Cron: a late full payment never settles the invoice, the row goes to review');
 assertEquals('late', $rig->row(22)['outcome'], 'The outcome is late');
 assertEquals(0, creditsOf($rig), 'No credit');
@@ -397,7 +402,8 @@ assertEquals('abcdefghijklmnopqrst', callPrivate(Payment_Adapter_Bitcoinsv::clas
 // Same, through a page reload instead of cron
 $rig = new Rig();
 $a = openInvoice($rig, 23);
-$rig->advance(3000);
+pollLater($rig, 23, 1000);
+$rig->advance(2000);
 $rig->pay($a, Q_SATS, true);
 $view = $rig->pageData($rig->html(23));
 assertTrue($view['state'] === 'closed' && $view['outcome'] === 'late' && creditsOf($rig) === 0, 'Opening the payment page again does not settle a late payment');
@@ -414,24 +420,54 @@ $rig->advance(2 * 86400);
 $rig->recheck();
 assertEquals('review', $rig->row(24)['state'], 'No separate rule after 24 hours');
 
-// A payment first seen within the slack after the deadline is on time
+// A 10-minute cron gap across the deadline: the payment found by the first check after it is on time
 $rig = new Rig();
 $a = openInvoice($rig, 25);
-pollLater($rig, 25, 1150);
-$rig->pay($a, Q_SATS, true);
-$r = pollLater($rig, 25, 20);
-assertTrue($r['state'] === 'paid' || $rig->row(25)['state'] === 'paid', 'First seen inside the 300 second slack: paid');
+$rig->advance(600);
+$rig->recheck();
+$rig->advance(600);
+$tx = $rig->pay($a, Q_SATS, true);
+$rig->recheck();
+assertEquals('paid', $rig->row(25)['state'], 'Found by the first check after a 10-minute gap across the deadline: paid');
 assertEquals(1, creditsOf($rig), 'One credit');
+assertEquals('paid', $rig->db->models['Invoice'][25]->status, 'The invoice is paid');
 
-// A part payment in time and the rest late: short, and the late part is not added
+// A part payment in time and the rest late that reaches the amount: paid late, never paid
 $rig = new Rig();
 $a = openInvoice($rig, 26);
 $rig->pay($a, 40_000_000, true);
 pollLater($rig, 26);
-pollLater($rig, 26, 1300);
-$rig->pay($a, 31_428_572, true);
-$r = pollLater($rig, 26, 30);
-assertTrue($r['outcome'] === 'short' && creditsOf($rig) === 0 && $rig->row(26)['state'] === 'review', 'The late rest does not make the payment whole');
+$r = pollLater($rig, 26, 1300);
+assertTrue($r['outcome'] === 'short' && $rig->row(26)['state'] === 'review', 'Setup: short at the deadline');
+$topUp = $rig->pay($a, 31_428_572, true);
+$rig->advance(1900);
+$rig->recheck();
+$r = $rig->poll(26);
+assertTrue($r['outcome'] === 'late' && creditsOf($rig) === 0 && $rig->row(26)['state'] === 'review', 'The late rest makes the total whole: paid late, nothing credited');
+assertEquals('late', $rig->row(26)['outcome'], 'The outcome becomes late');
+$rec = recordOf($rig, 26);
+assertTrue($rec->status === 'error' && $rec->error === $late && $rec->txn_status === 'late' && $rec->amount === '10.00', 'The record transaction gets the Paid late text and the invoice total');
+$topRec = array_values(array_filter($rig->db->models['Transaction'], static fn ($t) => $t->txn_id === $topUp . ':0'))[0] ?? null;
+assertTrue($topRec !== null && $topRec->status === 'error' && $topRec->error === $late, 'The top-up transaction says Paid late');
+assertTrue(in_array([26, $late . ' (tx ' . $topUp . ')'], $rig->invoiceService->notes, true), 'The invoice gets the Paid late note with the top-up transaction');
+assertEquals('unpaid', $rig->db->models['Invoice'][26]->status, 'The invoice stays unpaid');
+
+// The same with a top-up that does not reach the amount: paid partial
+$partial = 'Paid partial: the detected payments total less than the requested amount.';
+$rig = new Rig();
+$a = openInvoice($rig, 126);
+$rig->pay($a, 40_000_000, true);
+pollLater($rig, 126);
+pollLater($rig, 126, 1300);
+$topUp = $rig->pay($a, 20_000_000, true);
+$rig->advance(1900);
+$rig->recheck();
+$r = $rig->poll(126);
+assertTrue($r['outcome'] === 'short' && creditsOf($rig) === 0 && $rig->row(126)['outcome'] === 'short', 'A top-up that does not reach the amount: still short');
+$topRec = array_values(array_filter($rig->db->models['Transaction'], static fn ($t) => $t->txn_id === $topUp . ':0'))[0] ?? null;
+assertTrue($topRec !== null && $topRec->status === 'error' && $topRec->error === $partial, 'The top-up transaction says Paid partial');
+assertTrue(in_array([126, $partial . ' (tx ' . $topUp . ')'], $rig->invoiceService->notes, true), 'The invoice gets the Paid partial note with the top-up transaction');
+assertEquals('unpaid', $rig->db->models['Invoice'][126]->status, 'The invoice stays unpaid');
 
 // ---- The price is locked once a payment is seen ----------------------------------------------------------------
 $rig = new Rig();
@@ -468,7 +504,7 @@ $rig->recheck();
 assertEquals([$paying->status, $paying->amount, $paying->note, $paying->txn_status], $snapshot, 'The paying transaction is never changed again');
 assertEquals(2, creditsOf($rig), 'The new money is credited to the client');
 assertEquals('5.00', (string) number_format((float) $rig->store->credits[1]['amount'], 2, '.', ''), 'It is credited at the value that came in');
-assertEquals('Bitcoin SV (BSV) transaction ' . $second, $rig->clientService->calls[1][1], 'The balance line names the transaction');
+assertEquals('Bitcoin SV (BSV) payment to ' . $a . ' (tx ' . $second . ')', $rig->clientService->calls[1][1], 'The balance line names the address and the transaction');
 $extra = $rig->db->models['Transaction'][(int) $rig->store->credits[1]['rel_id']];
 assertTrue($extra->txn_id === $second . ':0' && $extra->status === 'processed' && $extra->amount === '5.00' && str_contains((string) $extra->note, 'kept as the client\'s credit'), 'The new money has a transaction of its own with the note');
 assertEquals('paid', $rig->row(130)['state'], 'The row stays paid');
@@ -500,20 +536,20 @@ assertTrue($rig->email->sent === [] && $rig->notification->messages === [], 'No 
 assertTrue(count(array_filter($rig->logger->lines, fn ($l) => str_starts_with($l, 'info') && str_contains($l, 'over the amount due'))) === 1, 'An info line is logged');
 assertTrue(!str_contains((string) recordOf($rig, 133)->note, 'Refund'), 'The transaction note carries no advice');
 
-// ---- Zero confirmations ----------------------------------------------------------------------------------------------------
+// ---- A saved High Speed works as Medium Speed ------------------------------------------------------------------------------
 $rig = new Rig(['policy_speed' => 'SPEED_HIGH']);
 $a = openInvoice($rig, 29);
 $rig->pay($a, Q_SATS, false);
 $r = pollLater($rig, 29);
-assertTrue($r['state'] === 'paid' && creditsOf($rig) === 1, 'With 0 confirmations an unconfirmed payment settles');
+assertTrue($r['state'] === 'seen' && creditsOf($rig) === 0, 'A saved High Speed: an unconfirmed payment waits');
 
 $rig = new Rig(['policy_speed' => 'SPEED_HIGH']);
 $a = openInvoice($rig, 30);
-$rig->pay($a, 50_000_000, false);
-$rig->pay($a, 21_428_572, false);
+$rig->pay($a, 50_000_000, true);
+$rig->pay($a, 21_428_572, true);
 $rig->setRate(14.0);
 $r = pollLater($rig, 30);
-assertEquals('paid', $r['state'], '0 confirmations: split payment settles');
+assertEquals('paid', $r['state'], 'A saved High Speed: a split payment settles at 1 confirmation');
 
 // ---- Re-quote -----------------------------------------------------------------------------------------------------------------
 $rig = new Rig();
@@ -623,7 +659,24 @@ for ($i = 0; $i < 4; $i++) {
 }
 assertEquals(1, creditsOf($rig), 'A second payment that drops before it confirms is never credited');
 assertTrue(empty($rig->row(141)['invalid_at']), 'The paid invoice is not flagged invalid by it');
-assertEquals('error', $rig->db->models['Transaction'][array_key_last($rig->db->models['Transaction'])]->status, 'Its transaction is marked Error');
+$dropped = $rig->db->models['Transaction'][array_key_last($rig->db->models['Transaction'])];
+assertTrue($dropped->status === 'error' && $dropped->amount === '0.00' && $dropped->error === 'Bitcoin SV (BSV) transaction ' . $second . ' was reverted or dropped.', 'Its transaction is marked Error with the amount 0');
+$dropNotes = array_values(array_filter($rig->invoiceService->notes, static fn (array $n): bool => str_contains($n[1], 'reverted or dropped')));
+assertEquals([[141, 'Bitcoin SV (BSV) transaction reverted or dropped: 0.35714286 BSV to ' . $a . ' (tx ' . $second . ').']], $dropNotes, 'The invoice gets one note, without Invoice remains unpaid');
+assertEquals('paid', $rig->db->models['Invoice'][141]->status, 'The invoice stays paid');
+$rig->chain->txs[$second]['dropped'] = false;
+$rig->advance(1900);
+$rig->recheck();
+$back = $rig->db->models['Transaction'][(int) $dropped->id];
+assertTrue($back->status === 'received' && $back->txn_status === 'seen' && empty($back->error), 'Back on the chain: its transaction is Received again');
+assertEquals(1, creditsOf($rig), 'Not credited before its confirmation');
+$rig->chain->confirm($second, $rig->chain->tip + 1, $rig->now);
+$rig->chain->tip++;
+$rig->cache->deleteItem('bsv_gateway.tip.main');
+$rig->advance(1900);
+$rig->recheck();
+assertEquals(2, creditsOf($rig), 'Back on the chain and confirmed: it is added to the balance');
+assertEquals('processed', $rig->db->models['Transaction'][(int) $dropped->id]->status, 'Its transaction is Processed');
 
 // ---- Low Speed counts confirmations from the chain height of the row --------------------------------------------------------
 $rig = new Rig(['policy_speed' => 'SPEED_LOW']);
@@ -665,3 +718,109 @@ $rig->pay($a, Q_SATS, false);
 $rig->db->models['Invoice'][145]->currency = 'EUR';
 pollLater($rig, 145, 1300);
 assertEquals('open', $rig->row(145)['state'], 'A changed invoice currency does not close the row as short');
+
+// ---- The invoice currency changed after a payment: judged against the BSV amount it was sent for ------------------------
+$rig = new Rig();
+$a = openInvoice($rig, 150);
+$tx = $rig->pay($a, Q_SATS, false);
+pollLater($rig, 150);
+$rig->db->models['Invoice'][150]->currency = 'EUR';
+$rig->db->models['Invoice'][150]->total = 9.0;
+$rig->chain->confirm($tx, $rig->chain->tip + 1, $rig->now);
+$rig->chain->tip++;
+$rig->cache->deleteItem('bsv_gateway.tip.main');
+$r = pollLater($rig, 150);
+assertTrue($r['state'] === 'paid' && $rig->db->models['Invoice'][150]->status === 'paid', 'Currency changed after the payment: the invoice is paid');
+assertTrue(creditsOf($rig) === 1 && (float) $rig->store->credits[0]['amount'] === 9.0, 'The client is credited the current total');
+
+// ---- A full payment in time that never gets its confirmation ---------------------------------------------------------------
+$invalid = 'Invalid: a fully paid invoice did not meet its settlement conditions within the configured monitoring period. Verify the payment independently before changing the status or refunding it.';
+$rig = new Rig();
+$a = openInvoice($rig, 151);
+$quoteAt = (int) $rig->row(151)['quote_at'];
+$tx = $rig->pay($a, Q_SATS, false);
+pollLater($rig, 151);
+$rig->advance($quoteAt + 900 + 86400 - 30 - $rig->now);
+$rig->recheck();
+assertTrue($rig->row(151)['state'] === 'open' && $rig->poll(151)['state'] === 'seen', 'Before the end of the monitoring period the payment stays seen');
+$rig->advance(15 * 60);
+$rig->recheck();
+$row = $rig->row(151);
+assertTrue($row['state'] === 'review' && $row['outcome'] === 'unconfirmed', '24 hours 15 minutes without a confirmation: the row goes to review, outcome unconfirmed');
+$rec = recordOf($rig, 151);
+assertTrue($rec->status === 'error' && $rec->error === $invalid && $rec->txn_status === 'invalid' && $rec->amount === '10.00', 'The transaction becomes Error with the Invalid text and the value that came in');
+assertTrue(in_array([151, $invalid], $rig->invoiceService->notes, true), 'The invoice gets the Invalid note');
+assertTrue(count(array_filter($rig->logger->lines, static fn (string $l): bool => $l === 'warning: Bitcoin SV (BSV) invoice #151 has payments that failed to confirm on time.')) === 1, 'A warning line is logged');
+assertEquals('unpaid', $rig->db->models['Invoice'][151]->status, 'The invoice stays unpaid');
+$r = $rig->poll(151);
+assertTrue($r['msg'] === 'invoice_expired' && $r['address'] === null, 'The page shows Invoice Expired and no address');
+$html = $rig->html(151);
+assertTrue(str_contains($html, 'Invoice Expired') && str_contains($html, 'An invoice is only valid for 15 minutes. Return to the store if you would like to resubmit a payment.'), 'The card has the Invoice Expired heading and body, filled in');
+assertTrue(str_contains($html, 'Txn ID: <span id="bsv-pay-txid" class="font-monospace">' . callPrivate(Payment_Adapter_Bitcoinsv::class, 'shortTxid', $tx) . '</span>'), 'The card has the Txn ID');
+$rig->chain->confirm($tx, $rig->chain->tip + 1, $rig->now);
+$rig->chain->tip++;
+$rig->cache->deleteItem('bsv_gateway.tip.main');
+$rig->advance(1900);
+$rig->recheck();
+$rig->poll(151);
+assertTrue($rig->db->models['Invoice'][151]->status === 'unpaid' && creditsOf($rig) === 0, 'A block after that does not pay the invoice');
+$rig->db->models['Invoice'][151]->status = 'paid';
+$r = $rig->poll(151);
+assertTrue($r['msg'] === 'closed_paid' && $rig->row(151)['state'] === 'review', 'Marked as paid in FOSSBilling: an open page that polls shows the invoice as paid, not Invoice Expired');
+
+// ---- A partial row and a data service outage across the deadline --------------------------------------------------------------
+$rig = new Rig();
+$a = openInvoice($rig, 152);
+$rig->pay($a, 40_000_000, true);
+$r = pollLater($rig, 152);
+assertEquals('partial', $r['state'], 'Setup: partial');
+$rig->chain->failNext('history', '503', 30);
+$r = pollLater($rig, 152, 1000);
+assertTrue($r['state'] === 'partial' && $r['address'] === $a && $r['due_bsv'] === '0.31428572', 'Outage past the deadline: the page still shows partial with the address and the amount due');
+assertTrue((int) $rig->row(152)['last_check_ok_at'] <= (int) $rig->row(152)['quote_at'] + 900 && $rig->row(152)['state'] === 'open', 'No good check after the deadline yet: the row stays open');
+$rig->chain->fail = [];
+$r = pollLater($rig, 152, 200);
+assertTrue($r['msg'] === 'closed_short' && $rig->row(152)['outcome'] === 'short', 'The first good check after the deadline: closed short');
+
+// ---- The transaction note: rate, source, quote time and confirmations -------------------------------------------------------
+$rig = new Rig();
+$a = openInvoice($rig, 153, 0.14);
+$row = $rig->row(153);
+assertEquals(1_000_000, (int) $row['quote_sats'], 'Setup: 0.14 USD at 14 USD is 1,000,000 sats');
+$tx = $rig->pay($a, 1_000_000, true);
+$height = $rig->chain->tip;
+pollLater($rig, 153);
+$note = (string) recordOf($rig, 153)->note;
+assertTrue(str_contains($note, $tx . ':0 1000000 sats (block ' . $height . ', 1 / 1 confirmations)'), 'Medium Speed at the block of the payment: 1 / 1 confirmations');
+assertTrue(str_contains($note, 'Rate: 1 BSV = 14.00 USD (CoinGecko, ' . date('Y-m-d H:i:s', (int) $row['quote_at']) . ')'), 'The note has the rate, its source and the time of the price');
+$ev = callPrivate($rig->adapter, 'evaluateRow', $rig->row(153), $rig->db->models['Invoice'][153]);
+assertTrue(str_contains(callPrivate($rig->adapter, 'recordNote', $rig->row(153), ['tip' => $height + 5] + $ev), '(block ' . $height . ', 1 / 1 confirmations)'), 'Medium Speed 5 blocks later: still 1 / 1, the count stops at the required');
+$tx2 = $rig->pay($a, 2_000, false);
+$rig->advance(61);
+$ev = callPrivate($rig->adapter, 'evaluateRow', $rig->row(153), $rig->db->models['Invoice'][153]);
+$rig->store->insertOutput(['bsv_invoice_id' => (int) $rig->row(153)['id'], 'txid' => $tx2, 'vout' => 0, 'sats' => 2000, 'first_seen_at' => $rig->now, 'prev_check_at' => null,
+    'last_seen_at' => $rig->now, 'present' => 1, 'height' => null, 'block_time' => null, 'created_at' => '', 'updated_at' => '']);
+$ev = callPrivate($rig->adapter, 'evaluateRow', $rig->row(153), $rig->db->models['Invoice'][153]);
+assertTrue(str_contains(callPrivate($rig->adapter, 'recordNote', $rig->row(153), $ev), $tx2 . ':0 2000 sats (unconfirmed, 0 / 1 confirmations)'), 'An unconfirmed payment: 0 / 1 confirmations');
+
+$rig = new Rig(['policy_speed' => 'SPEED_LOW']);
+$a = openInvoice($rig, 154);
+$tx = $rig->pay($a, Q_SATS, true);
+$height = $rig->chain->tip;
+$rig->chain->tip = $height + 2;
+$rig->cache->deleteItem('bsv_gateway.tip.main');
+pollLater($rig, 154);
+assertTrue(str_contains((string) recordOf($rig, 154)->note, $tx . ':0 ' . Q_SATS . ' sats (block ' . $height . ', 3 / 6 confirmations)'), 'Low Speed two blocks later: 3 / 6 confirmations');
+
+$rig = new Rig();
+$a = openInvoice($rig, 155);
+$rowId = (int) $rig->row(155)['id'];
+for ($i = 0; $i < 300; $i++) {
+    $rig->store->insertOutput(['bsv_invoice_id' => $rowId, 'txid' => hash('sha256', 'n' . $i), 'vout' => $i, 'sats' => 1000 + $i, 'first_seen_at' => $rig->now, 'prev_check_at' => null,
+        'last_seen_at' => $rig->now, 'present' => 1, 'height' => null, 'block_time' => null, 'created_at' => '', 'updated_at' => '']);
+}
+$ev = callPrivate($rig->adapter, 'evaluateRow', $rig->row(155), $rig->db->models['Invoice'][155]);
+$note = callPrivate($rig->adapter, 'recordNote', $rig->row(155), $ev);
+assertTrue(strlen($note) <= 3000 && str_ends_with($note, ' confirmations)'), '300 outputs: the note stays within 3000 characters and ends on a whole entry');
+$entries = explode('; ', substr($note, strpos($note, 'Outputs: ') + 9));
+assertTrue(count($entries) < 300 && array_filter($entries, static fn (string $e): bool => preg_match('/^[0-9a-f]{64}:\d+ \d+ sats \(unconfirmed, 0 \/ 1 confirmations\)$/', $e) !== 1) === [], 'Every entry in the note is whole, no transaction id is cut');

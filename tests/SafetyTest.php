@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 /**
- * The 1.0.4 safety release: the 0 confirmation warning and lock time guard, the watch to 6 confirmations and the
+ * The 1.0.4 safety release, as it stands now: no High Speed, the watch to 6 confirmations and the
  * invalid alert, the primary and fallback rate source, and the "Paid over" flag.
  */
 
@@ -62,50 +62,24 @@ function sfApi(): array
     return [$api, $http, $cache, $t];
 }
 
-// ---- F1: the warning --------------------------------------------------------------------------------------------------------
+// ---- F1: no High Speed --------------------------------------------------------------------------------------------------------
 $form = Payment_Adapter_Bitcoinsv::getConfig()['form']['policy_speed'][1];
-assertEquals(['SPEED_MEDIUM', 'SPEED_HIGH', 'SPEED_LOW', 'SPEED_LOWMEDIUM'], array_keys($form['multiOptions']), 'Policy Speed: Medium first (the default)');
+assertEquals(['SPEED_MEDIUM', 'SPEED_LOW', 'SPEED_LOWMEDIUM'], array_keys($form['multiOptions']), 'Policy Speed: Medium first (the default), no High Speed');
 
 $rig = new Rig(['policy_speed' => 'SPEED_HIGH']);
 $checks = $rig->adapter->testSetup()['checks'];
-$warn = array_values(array_filter($checks, fn (array $c): bool => $c['name'] === 'Confirmations'));
-assertTrue(count($warn) === 1 && $warn[0]['ok'] === null && ($warn[0]['warn'] ?? false) === true && str_contains($warn[0]['message'], 'Choosing to accept an unconfirmed invoice can lead to double-spending and is strongly discouraged.'), 'The setup check shows the warning sentence as a warning when High Speed is saved');
-$rig = new Rig();
-$checks = $rig->adapter->testSetup()['checks'];
-assertEquals([], array_values(array_filter($checks, fn (array $c): bool => $c['name'] === 'Confirmations')), 'With 1 confirmation the setup check has no warning line');
-
-// ---- F1: the lock time guard --------------------------------------------------------------------------------------------------
-$guard = function (array $lock, ?int $chainVinCount = 1) {
-    $rig = new Rig(['policy_speed' => 'SPEED_HIGH']);
-    $addr = sfOpen($rig, 1);
-    $txid = $rig->pay($addr, SF_Q, false);
-    $rig->chain->txs[$txid]['vin'] = $chainVinCount === 0 ? [] : [[str_repeat('ab', 32), 0]];
-    $rig->chain->lock[$txid] = $lock;
-
-    return [$rig, $txid, sfPoll($rig, 1)];
-};
-[$rig, $txid, $r] = $guard(['locktime' => 0, 'sequence' => 0xFFFFFFFF]);
-assertTrue($r['state'] === 'paid' && count($rig->store->credits) === 1, 'Lock time 0 with final inputs: counted without a confirmation');
-[$rig, $txid, $r] = $guard(['locktime' => 0, 'sequence' => 0xFFFFFFFD]);
-assertEquals('paid', $r['state'], 'Lock time 0 with a low sequence (plain RBF flag only): counted, the rule needs both');
-[$rig, $txid, $r] = $guard(['locktime' => 800000, 'sequence' => 0xFFFFFFFF]);
-assertEquals('paid', $r['state'], 'A lock time with every input final: counted');
-[$rig, $txid, $r] = $guard(['locktime' => 800000, 'sequence' => 0xFFFFFFFE], 0);
-assertEquals('seen', $r['state'], 'A lock time and no input listed is missing data: treated as signalling');
-[$rig, $txid, $r] = $guard(['locktime' => 800000, 'sequence' => 0xFFFFFFFE]);
-assertTrue($r['state'] === 'seen' && count($rig->store->credits) === 0, 'A lock time and a low input sequence: not counted without a confirmation');
-assertEquals(1, (int) array_values($rig->store->outputs)[0]['lock_signal'], 'The output is recorded as signalling a lock time');
+assertEquals([], array_values(array_filter($checks, fn (array $c): bool => $c['name'] === 'Confirmations')), 'A saved High Speed: the setup check has no Confirmations line');
+assertEquals(1, getPrivate($rig->adapter, 'minConfirmations'), 'A saved High Speed works as Medium Speed: 1 confirmation');
+$addr = sfOpen($rig, 1);
+$txid = $rig->pay($addr, SF_Q, false);
+$r = sfPoll($rig, 1);
+assertTrue($r['state'] === 'seen' && count($rig->store->credits) === 0, 'A saved High Speed: an unconfirmed payment waits for its confirmation');
 $rig->chain->confirm($txid, $rig->chain->tip + 1, $rig->now);
 $rig->chain->tip++;
 $rig->cache->deleteItem('bsv_gateway.tip.main');
 $r = sfPoll($rig, 1);
 assertTrue($r['state'] === 'paid' && count($rig->store->credits) === 1, 'The same payment is counted at its first confirmation');
-[$rig, $txid, $r] = $guard(['locktime' => null, 'sequence' => null]);
-assertTrue($r['state'] === 'seen' && count($rig->store->credits) === 0, 'An answer without the lock time is treated as signalling one');
-[$rig, $txid, $r] = $guard(['locktime' => 800000, 'sequence' => null]);
-assertEquals('seen', $r['state'], 'A lock time without the input sequences is treated as signalling one');
-[$rig, $txid, $r] = $guard(['locktime' => 0, 'sequence' => null]);
-assertEquals('paid', $r['state'], 'Lock time 0 needs no sequences');
+assertTrue(!str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), "'lock_signal' => \$"), 'No lock time signal is written any more');
 // The default of 1 confirmation is unchanged.
 $rig = new Rig();
 $addr = sfOpen($rig, 2);
@@ -117,7 +91,7 @@ $bt = new $none('main');
 $mapped = $bt->readTxs([['txid' => str_repeat('a1', 32), 'locktime' => 7, 'outputs' => [['index' => 0, 'satoshis' => 1, 'script' => '00']], 'inputs' => [['source' => ['txid' => str_repeat('b2', 32), 'index' => 0], 'sequence' => 4294967294]]]], [str_repeat('a1', 32)]);
 assertTrue(($mapped[str_repeat('a1', 32)]['locktime'] ?? null) === 7 && ($mapped[str_repeat('a1', 32)]['vin'][0]['sequence'] ?? null) === 4294967294, 'Bitails: the lock time and the input sequence are passed on when the answer has them');
 $mapped = $bt->readTxs([['txid' => str_repeat('a1', 32), 'outputs' => [['index' => 0, 'satoshis' => 1, 'script' => '00']], 'inputs' => []]], [str_repeat('a1', 32)]);
-assertTrue(!array_key_exists('locktime', $mapped[str_repeat('a1', 32)]), 'Bitails: no lock time in the answer, none in the result (so the guard applies)');
+assertTrue(!array_key_exists('locktime', $mapped[str_repeat('a1', 32)]), 'Bitails: no lock time in the answer, none in the result');
 
 // ---- F2: watch to 6 confirmations ---------------------------------------------------------------------------------------------
 $rig = new Rig();
@@ -228,7 +202,7 @@ assertEquals(0, $http->count('api.whatsonchain.com'), 'WhatsOnChain is never ask
 $rig = new Rig();
 $addr = sfOpen($rig, 20);
 assertEquals('coingecko', $rig->row(20)['quote_source'], 'An invoice is priced by CoinGecko');
-assertEquals('coingecko', $rig->pageData($rig->html(20))['powered_by'], 'The CoinGecko credit shows when CoinGecko set the price');
+assertTrue(!array_key_exists('powered_by', $rig->pageData($rig->html(20))), 'The payment page carries no CoinGecko credit; it is on the settings page');
 $rig = new Rig();
 $rig->cgRate = false;
 $addr = sfOpen($rig, 21);
@@ -264,7 +238,7 @@ assertTrue($r['state'] === 'paid' && (int) $rig->row(32)['paid_over'] === 0 && c
 
 // ---- Review fixes ------------------------------------------------------------------------------------------------------------
 // An unpaid invoice never keeps a vanished payment, even when no other provider can be asked.
-$rig = new Rig(['policy_speed' => 'SPEED_HIGH']);
+$rig = new Rig();
 $addr = sfOpen($rig, 40);
 $t1 = $rig->pay($addr, intdiv(SF_Q, 2), false);
 assertEquals('partial', sfPoll($rig, 40)['state'], 'Setup: half paid');
@@ -275,11 +249,11 @@ for ($i = 0; $i < 5; $i++) {
     sfPoll($rig, 40, 130);
 }
 assertEquals(0, (int) array_values($rig->store->outputs)[0]['present'], 'Unpaid row: the vanished half stops counting as in 1.0.3');
-$rig->pay($addr, SF_Q - intdiv(SF_Q, 2), false);
+$rig->pay($addr, SF_Q - intdiv(SF_Q, 2), true);
 $r = sfPoll($rig, 40, 130);
 assertTrue($r['state'] !== 'paid' && count($rig->store->credits) === 0 && $rig->db->load('Invoice', 40)->status === 'unpaid', 'The other half alone does not settle the invoice');
 // A stale provider that still has the unpaid payment does not keep it either.
-$rig = new Rig(['policy_speed' => 'SPEED_HIGH']);
+$rig = new Rig();
 $addr = sfOpen($rig, 41);
 $t1 = $rig->pay($addr, intdiv(SF_Q, 2), false);
 sfPoll($rig, 41);

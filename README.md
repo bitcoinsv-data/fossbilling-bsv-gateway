@@ -23,7 +23,7 @@ Tested on FOSSBilling 0.8.9 with PHP 8.3 and MySQL 8.4.
 1. In the admin area, open Extensions, find Bitcoin SV (BSV) and click Install. You can also copy the files of the release ZIP by hand to `library/Payment/Adapter/Bitcoinsv/` in your FOSSBilling folder.
 2. In the admin area, open System, Payment Gateways, New Payment Gateway, and install Bitcoinsv.
 3. Open the gateway, paste your xpub, tick Enabled and click Update Gateway.
-4. Press Test setup. Setup is complete when no line has a cross. To check the xpub, you can paste the first receiving address of your wallet, a sample receiving address from the same wallet, into the field above the button.
+4. Press Test Setup. Setup is complete when no line has a cross. To check the xpub, you can paste the first receiving address of your wallet, a sample receiving address from the same wallet, into the field above the button.
 
 The gateway installs and activates its companion module in modules/Bitcoinsv by itself. The module checks pending payments each time FOSSBilling's cron job runs, so you add no cron line of your own. If the copy fails, the gateway page shows the reason: copy the folder module/ of this gateway to modules/Bitcoinsv by hand and reload the page.
 
@@ -33,7 +33,7 @@ The gateway installs and activates its companion module in modules/Bitcoinsv by 
 | --- | --- |
 | Account extended public key (xpub) | From your wallet. Required when the gateway is enabled and Test Mode is off. |
 | Test account extended public key (tpub) | Required when the gateway is enabled and Test Mode is on. |
-| Policy Speed | How many confirmations a payment needs before the invoice is marked paid. High Speed: none, the invoice is marked paid as soon as the payment is seen. Medium Speed (default): 1 confirmation. Low Medium Speed: 2 confirmations. Low Speed: 6 confirmations. Choosing to accept an unconfirmed invoice can lead to double-spending and is strongly discouraged. Test setup shows this warning while High Speed is saved. |
+| Policy Speed | How many confirmations a payment needs before the invoice is marked paid. Medium Speed (default): 1 confirmation. Low Medium Speed: 2 confirmations. Low Speed: 6 confirmations. |
 | Underpayment Tolerance (%) | Percentage of invoice total by which an underpayment is still accepted (e.g. 2 = accept if paid ≥98%). Set to 0 to require exact amount. 0 to 100. Default 0. |
 
 ## Update
@@ -56,13 +56,13 @@ Turn on Enable Test Mode only with a tpub in the test field, and leave it off wi
 
 - Paid: the BSV amount is fixed when the payment page first shows the address, rounded up to the next satoshi, and is valid for 15 minutes. The price never moves, not even after a part payment. A payment that arrives in time, with the confirmations you set, marks the invoice paid and credits the invoice total.
 - Paid over: the invoice is paid and the client is credited the invoice total only. An invoice note lists what was received.
-- Paid partial: every payment to the address is added up. The page shows how much was received and how much is still due, and the customer sends the rest to the same address at the same price. A total within your tolerance counts as full payment. If the price runs out while the payment is still short, the invoice stays unpaid and nothing is credited. The transaction is marked Error, the invoice gets a note and the page tells the customer to contact you.
-- Paid late: a full payment that arrives after the price ran out is recorded but never pays the invoice. The transaction is marked Error and the invoice gets a note. You use Mark as Paid in FOSSBilling, or refund from your wallet.
-- New price: when the price has run out and no payment has been found on the address, the page offers a new price. Pressing the button checks the address first. Once a payment is seen the price stays locked.
+- Paid partial: every payment to the address is added up. The page shows how much is still due, and the customer sends the rest to the same address at the same price. A total within your tolerance counts as full payment. If the price runs out while the payment is still short, the invoice stays unpaid and nothing is credited. The transaction is marked Error, the invoice gets a note and the page tells the customer to contact you.
+- Paid late: when the price has run out and the payments made in time plus the payments made after it reach the amount, the total is recorded as paid late and never pays the invoice. The transaction is marked Error and the invoice gets a note. You use Mark as Paid in FOSSBilling, or refund from your wallet.
+- New price: when the price has run out and no payment has been found on the address, the page sets a new price by itself when the countdown ends, after it checks the address. Once a payment is seen the price stays locked.
 - Watched for 24 hours: an invoice address is checked until 24 hours after its price ran out. The address of a paid invoice is also checked until its payments have 6 confirmations, whichever comes later. Money sent after that stays in your wallet.
-- Money after the invoice was paid: it is added to the client's balance with a note, and its own transaction is recorded. Money that arrives for an invoice that was canceled or closed is recorded as an Error transaction that names the invoice status. Nothing is credited.
+- Failed to confirm: a full payment made in time that has no confirmation 24 hours after the price ran out is marked Invalid. The transaction is marked Error, the invoice gets a note and stays unpaid, and FOSSBilling's log gets a warning.
+- Money after the invoice was paid: it is added to the client's balance with a note, and its own transaction is recorded. Money that arrives for an invoice that was canceled or closed is recorded as an Error transaction that names the invoice status. Nothing is credited. If that money leaves the chain, its transaction is marked Error with the amount 0 and the invoice gets a note. If it comes back, it is added to the balance.
 - Dropped: a payment that is missing from two complete answers of the data services 120 seconds apart stops counting before the invoice is paid. Its transaction is marked Error, the invoice gets a note and the page tells the customer.
-- Lock time: with High Speed, a payment whose transaction has a lock time and an input sequence below 0xFFFFFFFF is not counted until it has 1 confirmation. A data service answer that does not carry the lock time and the input sequences counts as signalling a lock time.
 - Six confirmations: after an invoice is marked paid, the gateway keeps reading the payment transactions on each check until every payment has 6 confirmations, and records when that happened.
 - Invalid: if a payment that settled an invoice is no longer on the chain, the gateway asks every data service for the transaction by its id. The payment is flagged invalid only when none has it and at least one other answered that it does not. This applies until the payment has 6 confirmations. The transaction and the invoice get the note "Payment invalid: transaction <txid> is no longer on the chain. Do not deliver until it is back on the chain.", a separate Error transaction with the amount 0 is recorded, and an error line is written to FOSSBilling's log. The invoice stays paid and nothing is credited back: you decide what to do. If the transaction is found again, the flag and the extra transaction are cleared and the log says so.
 - Returning from a wallet app does not mark an invoice paid. Only the chain check does.
@@ -75,7 +75,7 @@ The client gets FOSSBilling's own Payment Received email when the invoice is pai
 
 Payments are read from public BSV data services: WhatsOnChain, BananaBlocks and Bitails. If one does not answer, the next one in the list is asked. Prices come from CoinGecko. BananaBlocks is asked only when CoinGecko gives no price. All calls come from your server, which needs outbound HTTPS to these hosts.
 
-When CoinGecko set the price, the payment page shows "Powered by CoinGecko" under the exchange rate, with a link to coingecko.com, as CoinGecko's API terms require.
+The gateway settings page credits CoinGecko with a link to coingecko.com, as CoinGecko's API terms require. The payment page shows no credit.
 
 If no source has a price in the currency of an invoice, the payment page shows no address and FOSSBilling's log says so. The customer can still pay with another payment method.
 
