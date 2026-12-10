@@ -364,3 +364,26 @@ assertEquals(null, apiRig()[0]->rate('US$'), 'A currency code with odd character
 // The order of the chain data services is fixed
 [$api] = apiRig('', 'main', ['whatsonchain', 'bananablocks', 'bitails']);
 assertEquals(['whatsonchain', 'bananablocks', 'bitails'], array_map(static fn ($p): string => $p->name(), $api->providers()), 'Live network: WhatsOnChain, BananaBlocks, Bitails');
+
+// One CoinGecko request for all the currencies of FOSSBilling
+[$api, $http, $cache, $t] = apiRig();
+$dbal = new FakeStaffDbal();
+$dbal->currencies = ['CHF', 'EUR', 'USD'];
+getPrivate($api, 'di')['dbal'] = $dbal;
+$http->route('GET', 'coingecko.com', fn () => [200, '{"bitcoin-cash-sv":{"chf":12.1,"eur":13.2,"usd":14.3}}']);
+assertEquals(['rate' => 14.3, 'source' => 'coingecko'], $api->rateQuote('USD'), 'USD page: the price comes from the batched request');
+assertEquals(1, $http->count('coingecko.com'), 'One CoinGecko request');
+assertTrue(str_contains($http->log[0]['url'], 'vs_currencies=chf,eur,usd&'), 'The request asks for every currency, in the order of the currency table');
+assertEquals(['rate' => 13.2, 'source' => 'coingecko'], $api->rateQuote('EUR'), 'EUR page after the USD page: the saved price');
+assertEquals(1, $http->count('coingecko.com'), 'EUR page within 120 seconds of the USD page: no request');
+$t->now += 121;
+$api->rateQuote('EUR');
+assertEquals(2, $http->count('coingecko.com'), 'After 120 seconds the prices are read again, in one request');
+
+// Test setup: one fresh request, saved prices are not read, every price found is saved
+$errors = [];
+$quotes = $api->freshQuotes(['CHF', 'EUR', 'USD', 'XYZ'], $errors);
+assertEquals(3, $http->count('coingecko.com'), 'Test setup makes one fresh request, also with saved prices');
+assertTrue(str_contains($http->log[count($http->log) - 1]['url'], 'vs_currencies=chf,eur,usd,xyz&'), 'The fresh request asks for all the currencies given');
+assertEquals(['CHF', 'EUR', 'USD'], array_keys($quotes), 'A quote for each currency CoinGecko priced');
+assertEquals(['XYZ' => ['CoinGecko gave no price.', 'BananaBlocks does not have XYZ.']], $errors, 'The reasons for the currency without a price');

@@ -161,10 +161,58 @@ assertTrue(str_starts_with($m->logged[1] ?? '', 'error: Bitcoin SV (BSV): the cr
 assertEquals([], array_keys($m->rig->db->models['Transaction'] ?? []), 'The cron hook writes no callback row');
 $m->rig->advance(600);
 Box\Mod\Bitcoinsv\Service::onAfterAdminCronRun(new Box_Event($m->di));
-assertEquals(2, count($m->logged), 'The same failure is logged at most once an hour');
-$m->rig->advance(3600);
-Box\Mod\Bitcoinsv\Service::onAfterAdminCronRun(new Box_Event($m->di));
-assertEquals(4, count($m->logged), 'After an hour the failures are logged again');
+assertEquals(4, count($m->logged), 'A second failing cron run 10 minutes later logs its two lines again');
+assertTrue(str_starts_with($m->logged[2], 'error: Bitcoin SV (BSV): the cron check failed: boom') && str_starts_with($m->logged[3], 'error: Bitcoin SV (BSV): the cron check failed: The underpayment tolerance'), 'Each run writes the same lines, at the same level');
+
+// The gateway class is loaded in this process, so the case where it is missing runs in a separate PHP process
+// with an empty library folder, a logger and a cache with its own clock.
+$noAdapterDir = sys_get_temp_dir() . '/bsv-noadapter-' . getmypid();
+@mkdir($noAdapterDir . '/library', 0777, true);
+file_put_contents($noAdapterDir . '/run.php', <<<'PHP'
+<?php
+declare(strict_types=1);
+define('PATH_LIBRARY', $argv[2] . '/library');
+eval('namespace Pimple; class Container implements \ArrayAccess { private array $v = []; public function offsetExists($k): bool { return isset($this->v[$k]); } public function offsetGet($k): mixed { return $this->v[$k]; } public function offsetSet($k, $val): void { $this->v[$k] = $val; } public function offsetUnset($k): void { unset($this->v[$k]); } }');
+eval('namespace FOSSBilling; interface InjectionAwareInterface {}');
+eval('class Box_Event { public function __construct(private $di) {} public function getDi() { return $this->di; } }');
+require $argv[1];
+$GLOBALS['clock'] = 1_000_000;
+$GLOBALS['lines'] = [];
+$GLOBALS['saved'] = [];
+$di = new Pimple\Container();
+$di['logger'] = new class {
+    public function __call(string $level, array $args): void
+    {
+        $GLOBALS['lines'][] = $level . ': ' . (string) ($args[0] ?? '');
+    }
+};
+$di['cache'] = new class {
+    public function getItem(string $key): object
+    {
+        return new class($key) {
+            public int $until = 0;
+            public function __construct(public string $key) {}
+            public function isHit(): bool { return ($GLOBALS['saved'][$this->key] ?? 0) > $GLOBALS['clock']; }
+            public function set(mixed $v): void {}
+            public function expiresAfter(int $s): void { $this->until = $GLOBALS['clock'] + $s; }
+        };
+    }
+    public function save(object $item): bool { $GLOBALS['saved'][$item->key] = $item->until; return true; }
+    public function deleteItem(string $key): bool { unset($GLOBALS['saved'][$key]); return true; }
+};
+Box\Mod\Bitcoinsv\Service::onAfterAdminCronRun(new Box_Event($di));
+$GLOBALS['clock'] += 600;
+Box\Mod\Bitcoinsv\Service::onAfterAdminCronRun(new Box_Event($di));
+echo json_encode(['loaded' => class_exists('Payment_Adapter_Bitcoinsv', false), 'lines' => $GLOBALS['lines']]);
+PHP);
+exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($noAdapterDir . '/run.php') . ' ' . escapeshellarg(realpath(__DIR__ . '/../module/Service.php')) . ' ' . escapeshellarg($noAdapterDir) . ' 2>&1', $noAdapterOut, $noAdapterCode);
+$noAdapter = json_decode(implode("\n", $noAdapterOut), true);
+@unlink($noAdapterDir . '/run.php');
+@rmdir($noAdapterDir . '/library');
+@rmdir($noAdapterDir);
+assertTrue($noAdapterCode === 0 && is_array($noAdapter) && $noAdapter['loaded'] === false, 'Module without the gateway: the hook runs and finds no gateway class');
+$skipped = 'info: Bitcoin SV (BSV): the payment gateway is not installed. The cron check was skipped.';
+assertTrue(is_array($noAdapter) && $noAdapter['lines'] === [$skipped, $skipped], 'Module without the gateway: two cron runs 10 minutes apart write the info line twice');
 
 $m = new ModuleRig();
 $m->di['db'] = new class {
@@ -222,14 +270,14 @@ assertEquals(['error' => true], $r, 'A failure inside the gateway is not shown a
 $m = new ModuleRig();
 $admin = $m->api(Box\Mod\Bitcoinsv\Api\Admin::class);
 $r = $admin->test_setup(['gateway_id' => 7]);
-assertTrue($r['checks'] === [] && str_contains($r['error'][0], 'Save the gateway first'), 'Unknown gateway: a plain message');
+assertTrue($r['checks'] === [] && $r['error'][0] === 'Click Update Gateway to save settings and then hit Test Setup', 'Unknown gateway: save the settings first');
 $m->addGateway(8, $m->rig->adapter, ['xpub' => '']);
 $r = $admin->test_setup(['gateway_id' => 8]);
-assertTrue(str_contains($r['error'][0], 'The xpub is not set') && $r['checks'] === [], 'Empty xpub: Paste it, click Update Gateway, then press Test setup');
+assertTrue($r['error'][0] === 'Account extended public key (xpub) is not set. Please enter your Account extended public key (xpub) and hit Update Gateway to save changes' && $r['checks'] === [], 'Empty xpub: enter it and save');
 $testRow = $m->addGateway(9, $m->rig->adapter, ['xpub' => Rig::XPUB, 'tpub' => '']);
 $testRow->test_mode = 1;
 $r = $admin->test_setup(['gateway_id' => 9]);
-assertTrue(str_contains($r['error'][0], 'The tpub is not set') && $r['checks'] === [], 'Test Mode with an empty tpub: the tpub is asked for, the xpub is not used');
+assertTrue(str_contains($r['error'][0], 'Test account extended public key (tpub) is not set') && $r['checks'] === [], 'Test Mode with an empty tpub: the tpub is asked for, the xpub is not used');
 $m->addGateway(3, $m->rig->adapter);
 $r = $admin->test_setup(['gateway_id' => 3, 'address' => '<script>']);
 assertTrue(str_contains($r['error'][0], 'not valid'), 'A sample address with odd characters is refused');
@@ -237,8 +285,9 @@ $m->rig->http->route('GET', '/chain/info', fn () => [200, '{"blocks":977800}']);
 $r = $admin->test_setup(['gateway_id' => 3, 'address' => Rig::ADDR0]);
 assertEquals([], $r['error'], 'No error when the setup is complete');
 $names = array_column($r['checks'], 'name');
-assertEquals(['Module', 'Cron', 'xpub', 'Your address', 'Blockchain data', 'Exchange rate'], $names, 'One line each: module, cron, key, sample address, chain data, exchange rate');
+assertEquals(['Module', 'Cron', 'xpub', 'Your address', 'Tables', 'Blockchain data', 'Price feed'], $names, 'One line each: module, cron, key, sample address, tables, chain data, price feed');
 $byName = array_column($r['checks'], null, 'name');
+assertTrue($byName['Tables']['ok'] === true && $byName['Tables']['message'] === '', 'Tables line: a tick when the tables are ready');
 assertTrue($byName['Module']['ok'] === true && str_contains($byName['Module']['message'], 'version 1.0.1'), 'Module line: active and version');
 assertTrue($byName['Cron']['ok'] === true && str_contains($byName['Cron']['message'], '2026-11-30 10:00:00'), 'Cron line: hooked and last run');
 assertTrue($byName['xpub']['ok'] === true && $byName['xpub']['message'] === 'Valid for the live network.', 'xpub line: valid for the live network');
@@ -246,7 +295,7 @@ assertTrue($byName['Your address']['ok'] === true && $byName['Your address']['me
 assertTrue($byName['Blockchain data']['ok'] === true && $byName['Blockchain data']['message'] === '', 'Blockchain data: one mark, no text');
 assertTrue(count($byName['Blockchain data']['details']) === 1 && str_starts_with($byName['Blockchain data']['details'][0], 'Bitails'), 'Blockchain data: the service that failed gets its own line, the others none');
 assertTrue(!isset($byName['Addresses']) && !isset($byName['WhatsOnChain']) && !isset($byName['BananaBlocks']) && !isset($byName['Bitails']), 'No address list and no line for each service');
-assertTrue($byName['Exchange rate']['ok'] === true && $byName['Exchange rate']['marks'] === [['label' => 'USD', 'ok' => true]] && $byName['Exchange rate']['details'] === [], 'Exchange rate: one mark for the one currency');
+assertTrue($byName['Price feed']['ok'] === true && $byName['Price feed']['marks'] === [['label' => 'USD', 'ok' => true]] && $byName['Price feed']['details'] === [], 'Price feed: one mark for the one currency');
 $r = $admin->test_setup(['gateway_id' => 3, 'address' => '1BoatSLRHtKNngkdXEeobR76b53LETtpyT']);
 $byName = array_column($r['checks'], null, 'name');
 assertTrue($byName['Your address']['ok'] === false && str_contains($byName['Your address']['message'], 'not one of m/0/0 to m/0/9') && str_contains($byName['Your address']['message'], 'account xpub'), 'A sample address of another wallet is refused with a hint');
@@ -266,17 +315,27 @@ $m->rig->dbal->currencies = ['USD', 'EUR', 'CHF'];
 $m->rig->rates = ['USD' => 14.0, 'EUR' => 12.0];
 $m->rig->http->route('GET', '/chain/info', fn () => [200, '{"blocks":977800}']);
 $r = $m->api(Box\Mod\Bitcoinsv\Api\Admin::class)->test_setup(['gateway_id' => 3]);
-$rates = array_column($r['checks'], null, 'name')['Exchange rate'];
-assertEquals([['label' => 'USD', 'ok' => true], ['label' => 'EUR', 'ok' => true], ['label' => 'CHF', 'ok' => false]], $rates['marks'], 'Exchange rate: a mark for each currency, CHF without a price');
-assertTrue($rates['ok'] === false && $rates['details'] === ['CHF: CoinGecko gave no price. BananaBlocks does not have CHF.'], 'Exchange rate: a cross and the reason for the currency without a price');
+$rates = array_column($r['checks'], null, 'name')['Price feed'];
+assertEquals([['label' => 'USD', 'ok' => true], ['label' => 'EUR', 'ok' => true], ['label' => 'CHF', 'ok' => false]], $rates['marks'], 'Price feed: a mark for each currency, CHF without a price');
+assertTrue($rates['ok'] === false && $rates['details'] === ['CHF: CoinGecko gave no price. BananaBlocks does not have CHF.'], 'Price feed: a cross and the reason for the currency without a price');
 $m->rig->rates['CHF'] = 11.0;
 $m->rig->cache->deleteItem('bsv_gateway.rate.fail.CHF');
-$rates = array_column($m->api(Box\Mod\Bitcoinsv\Api\Admin::class)->test_setup(['gateway_id' => 3])['checks'], null, 'name')['Exchange rate'];
-assertTrue($rates['ok'] === true && $rates['details'] === [], 'Exchange rate: all currencies priced');
+$rates = array_column($m->api(Box\Mod\Bitcoinsv\Api\Admin::class)->test_setup(['gateway_id' => 3])['checks'], null, 'name')['Price feed'];
+assertTrue($rates['ok'] === true && $rates['details'] === [], 'Price feed: all currencies priced');
 $m->rig->rates['EUR'] = 99.0;
 $callsBefore = $m->rig->http->count('coingecko.com');
 $m->api(Box\Mod\Bitcoinsv\Api\Admin::class)->test_setup(['gateway_id' => 3]);
-assertEquals($callsBefore + 3, $m->rig->http->count('coingecko.com'), 'Test setup fetches each price again, it does not use a saved one');
+assertEquals($callsBefore + 1, $m->rig->http->count('coingecko.com'), 'Test setup asks CoinGecko once for all three currencies, also with saved prices');
+assertEquals(['rate' => 99.0, 'source' => 'coingecko'], $m->rig->cache->getItem('bsv_gateway.rate.EUR')->get(), 'The new EUR price from that request is saved and used');
+assertEquals(99.0, $m->rig->apiObject->rateQuote('EUR')['rate'], 'A payment page in EUR uses the new price');
+
+// Tables: a schema error is shown with its message
+$m = new ModuleRig();
+$m->addGateway(3, $m->rig->adapter);
+$m->rig->http->route('GET', '/chain/info', fn () => [200, '{"blocks":977800}']);
+$m->rig->store->failSchema = 'Table bsv_gateway_invoice could not be created';
+$tables = array_column($m->api(Box\Mod\Bitcoinsv\Api\Admin::class)->test_setup(['gateway_id' => 3])['checks'], null, 'name')['Tables'];
+assertTrue($tables['ok'] === false && $tables['message'] === 'Table bsv_gateway_invoice could not be created', 'Tables line: a cross and the error message when the tables cannot be made');
 
 // Blockchain data: a cross and one line for each service that failed
 $m = new ModuleRig();
@@ -291,15 +350,14 @@ $m->rig->http->route('GET', 'bananablocks.com/api/v1/bsv', fn () => [503, '']);
 $byName = array_column($m->api(Box\Mod\Bitcoinsv\Api\Admin::class)->test_setup(['gateway_id' => 3])['checks'], null, 'name');
 assertTrue($byName['Blockchain data']['ok'] === false && count($byName['Blockchain data']['details']) === 3, 'No service answers: a cross and three lines');
 
-// A zero confirmation speed: an orange line with no mark
-$m = new ModuleRig(['policy_speed' => 'SPEED_HIGH']);
-$m->addGateway(3, $m->rig->adapter);
-$m->rig->http->route('GET', '/chain/info', fn () => [200, '{"blocks":977800}']);
-$byName = array_column($m->api(Box\Mod\Bitcoinsv\Api\Admin::class)->test_setup(['gateway_id' => 3])['checks'], null, 'name');
-assertTrue($byName['Confirmations']['ok'] === null && ($byName['Confirmations']['warn'] ?? false) === true && $byName['Confirmations']['message'] === 'Choosing to accept an unconfirmed invoice can lead to double-spending and is strongly discouraged.', 'Confirmations 0: a warning with no tick');
-$m = new ModuleRig(['policy_speed' => 'SPEED_LOW']);
-$m->addGateway(3, $m->rig->adapter);
-assertTrue(!isset(array_column($m->api(Box\Mod\Bitcoinsv\Api\Admin::class)->test_setup(['gateway_id' => 3])['checks'], null, 'name')['Confirmations']), 'Confirmations 6: no line');
+// No Confirmations line for any speed, also for a saved High Speed
+foreach (['SPEED_HIGH', 'SPEED_MEDIUM', 'SPEED_LOWMEDIUM', 'SPEED_LOW'] as $speed) {
+    $m = new ModuleRig(['policy_speed' => $speed]);
+    $m->addGateway(3, $m->rig->adapter);
+    $m->rig->http->route('GET', '/chain/info', fn () => [200, '{"blocks":977800}']);
+    $byName = array_column($m->api(Box\Mod\Bitcoinsv\Api\Admin::class)->test_setup(['gateway_id' => 3])['checks'], null, 'name');
+    assertTrue(!isset($byName['Confirmations']), "{$speed}: no Confirmations line");
+}
 
 // Test Mode: the tpub is checked
 $tpubKey = 'tpubD8eQVK4Kdxg3gHrF62jGP7dKVCoYiEB8dFSpuTawkL5YxTus5j5pf83vaKnii4bc6v2NVEy81P2gYrJczYne3QNNwMTS53p5uzDyHvnw2jm';
@@ -318,11 +376,13 @@ $m->lastCron = null;
 $m->rig->http->route('GET', '/chain/info', fn () => [200, '{"blocks":977800}']);
 $byName = array_column($m->api(Box\Mod\Bitcoinsv\Api\Admin::class)->test_setup(['gateway_id' => 3])['checks'], null, 'name');
 assertTrue($byName['Module']['ok'] === false && $byName['Cron']['ok'] === false, 'Module not active and hook missing: crosses with a hint');
-assertTrue(str_contains($byName['Module']['message'], 'Activate Bitcoin SV (BSV) under Extensions'), 'Module line: the hint names the Extensions page');
+assertTrue($byName['Module']['message'] === 'Not active. Activate Bitcoin SV (BSV) under Extensions in the admin area.', 'Module line: the hint names the Extensions page');
+assertEquals("Not hooked into FOSSBilling's cron. Deactivate and activate the Bitcoin SV (BSV) module again.", $byName['Cron']['message'], 'Cron line: not hooked');
 $panel = callPrivate(Payment_Adapter_Bitcoinsv::class, 'setupPanel');
 assertTrue(str_contains($panel, "document.addEventListener('submit'") && str_contains($panel, '{ edited = false; }'), 'Saving the gateway form counts as saved, because FOSSBilling saves it without a reload');
 assertTrue(str_contains($panel, 'code(err) !== 715') && str_contains($panel, "post('extension/activate', { type: 'mod', id: 'bitcoinsv' })"), 'When the module is not active, Test setup activates it once and tests again');
 assertTrue(str_contains($panel, "'#b26205'") && str_contains($panel, 'c.warn'), 'The panel paints a warning orange');
+assertTrue(str_contains($panel, '>Test Setup</button>') && str_contains($panel, "'Click Update Gateway to save settings and then hit Test Setup'") && str_contains($panel, "'Testing Bitcoin SV (BSV) setup...'") && str_contains($panel, "'Test Setup failed before it could complete. Check that the Bitcoin SV (BSV) module is active and your admin session is still valid.'"), 'The panel texts follow the Blockonomics Test Setup panel');
 assertTrue(!str_contains($panel, 'Next invoice address') && !str_contains($panel, 'Please check that your wallet'), 'The panel has no address list');
 
 // Test setup switches the module on again when it is off
@@ -382,9 +442,13 @@ foreach (array_keys($labels) as $k) {
         $messages[] = substr($k, 0, -7);
     }
 }
-foreach (['waiting', 'expired', 'seen', 'seen_zero', 'finalizing', 'finalizing_zero', 'finalizing_late', 'partial', 'partial_unknown', 'closed_short', 'closed_late', 'paid', 'closed_paid', 'closed_other'] as $msg) {
+foreach (['waiting', 'seen', 'finalizing', 'finalizing_late', 'partial', 'closed_short', 'closed_late', 'invoice_expired', 'paid', 'closed_paid', 'closed_other'] as $msg) {
     assertTrue(in_array($msg, $messages, true) && $labels[$msg] !== '' && $labels[$msg . '_detail'] !== '', "Status line and sentence exist for {$msg}");
 }
+foreach (['expired'] as $msg) {
+    assertTrue($labels[$msg] !== '' && !isset($labels[$msg . '_detail']), "A heading and no sentence for {$msg}");
+}
+assertTrue(array_filter(array_keys($labels), static fn (string $k): bool => str_contains($k, '_zero') || str_contains($k, 'partial_unknown')) === [] && !isset($labels['new_price']) && !isset($labels['expired_detail']), 'No 0-confirmation texts, no partial_unknown, no Get a new price');
 foreach (['not_ready_chain', 'not_ready_rate', 'zero_total', 'unavailable'] as $msg) {
     assertTrue($labels[$msg] !== '' && !isset($labels[$msg . '_detail']), "One sentence and no heading for {$msg}");
 }
@@ -404,9 +468,21 @@ assertEquals('You can safely close this page. Your invoice will be marked paid a
 assertEquals($labels['seen_detail'], $labels['finalizing_detail'], 'Finalizing says the same');
 assertEquals('Amount was short', $labels['partial'], 'Partial status line');
 assertEquals('Payment confirmed', $labels['paid'], 'Paid status line');
-assertEquals('Price expired', $labels['expired'], 'Expired status line');
-$rigZero = new Rig(['policy_speed' => 'SPEED_HIGH']);
-assertTrue(!str_contains($labels['finalizing_zero_detail'], 'confirmation') && !str_contains($labels['finalizing_late_detail'], 'confirm'), 'The texts that can show with 0 confirmations do not speak of a confirmation');
+assertEquals('The price quote for your order has expired.', $labels['expired'], 'Expired status line');
+assertEquals('Invoice Expired', $labels['invoice_expired'], 'Invoice Expired heading');
+assertEquals('An invoice is only valid for 15 minutes. Return to the store if you would like to resubmit a payment.', $labels['invoice_expired_detail'], 'Invoice Expired body, the minutes and the shop filled in');
+assertEquals('This invoice will expire in :time', $labels['time_left'], 'Countdown line');
+assertEquals('1 BSV = :rate :currency, updates in :time', $labels['rate_line_refresh'], 'Rate line of a price that is set again');
+assertEquals('View invoice', $labels['continue'], 'The button after payment says View invoice');
+assertEquals('Payment received, amount was short', $labels['closed_short'], 'Short at the deadline: heading');
+assertEquals('Invoice Expired', $labels['closed_late'], 'Paid late: the Invoice Expired heading');
+assertEquals('Invoice Paid', $labels['closed_paid'], 'Paid invoice heading');
+assertEquals('This invoice is paid.', $labels['closed_paid_detail'], 'Paid invoice sentence');
+assertEquals('Please send :due BSV to the address above.', $labels['partial_detail'], 'Partial: the amount still due');
+assertEquals("Your payment is confirmed on the network, but the invoice hasn't updated yet. It's safe to close this page. If it isn't marked paid within a few minutes, please contact support with Txn ID :txid.", $labels['finalizing_late_detail'], 'Finalizing for long: the Txn ID is named');
+$txid = str_repeat('ab', 32);
+assertEquals('... Txn ID ' . substr($txid, 0, 10) . "\u{2026}" . substr($txid, -6) . '.', callPrivate(Payment_Adapter_Bitcoinsv::class, 'fillLabel', '... Txn ID :txid.', ['txid' => $txid]), 'The Txn ID is filled in short');
+assertEquals('Txn ID unavailable.', callPrivate(Payment_Adapter_Bitcoinsv::class, 'fillLabel', 'Txn ID :txid.', ['txid' => null]), 'No transaction: unavailable');
 $script = callPrivate(Payment_Adapter_Bitcoinsv::class, 'script');
 assertTrue(str_contains($script, 'if (!finalSince) { finalSince = Date.now(); }') && str_contains($script, "if (Date.now() - finalSince >= 180000) { msg = 'finalizing_late'; }"), 'The page shows the late text after it has shown a finalizing message for 3 minutes');
 assertTrue(str_contains($script, '} else { finalSince = 0; }'), 'The 3 minutes start again after any other message');
@@ -415,7 +491,9 @@ $html = $rig->html(120);
 assertTrue(str_contains($html, 'BSV address') && str_contains($html, 'The invoice is marked paid after 1 confirmation.') && str_contains($html, 'Awaiting payment'), 'The page shows the address label, the confirmation note and the status line');
 $rig0 = new Rig(['policy_speed' => 'SPEED_HIGH']);
 $rig0->invoice(121);
-assertTrue(str_contains($rig0->html(121), 'as soon as it is seen on the network'), 'With 0 confirmations the note says so');
+$html0 = $rig0->html(121);
+assertTrue(str_contains($html0, 'The invoice is marked paid after 1 confirmation.') && !str_contains($html0, 'as soon as it is seen on the network'), 'A saved High Speed: the note says after 1 confirmation');
+assertTrue(str_contains(callPrivate($rig0->adapter, 'labels')['seen_detail'], 'after 1 confirmation.'), 'A saved High Speed: the seen text says after 1 confirmation');
 
 // ---- A confirmed-only provider ----
 $bitailsRig = function (): Rig {
@@ -613,10 +691,102 @@ while ($rig->now - $t0 < 1500) {
 }
 $out = $rig->store->listOutputs((int) $rig->row(135)['id']);
 assertTrue((int) $out[0]['present'] === 0 && $v['state'] === 'expired', 'After 25 minutes without the payment in the answers the price is shown as expired');
-assertEquals(false, $v['can_requote'], 'No "Get a new price" button while a payment is recorded for the address');
+assertEquals(false, $v['can_requote'], 'No new price while a payment is recorded for the address');
 $quote = $rig->row(135)['quote_at'];
 $rig->adapter->pageStatus(135, callPrivate($rig->adapter, 'statusToken', 135, $addr), 'requote');
 assertEquals($quote, $rig->row(135)['quote_at'], 'A requote request changes nothing while a payment is recorded');
+assertEquals('invoice_expired', $v['msg'], 'A recorded payment that dropped: no new price is possible, the page shows Invoice Expired');
+$rig->system->company = ['name' => 'Example Shop', 'email' => 'billing@example.test'];
+$html = $rig->html(135);
+assertTrue(str_contains($html, 'Invoice Expired') && str_contains($html, 'An invoice is only valid for 15 minutes. Return to Example Shop if you would like to resubmit a payment.'), 'The card has the Invoice Expired heading and body');
+assertTrue(str_contains($html, '<a id="bsv-pay-contact" href="mailto:billing@example.test">Contact us</a>'), 'The card has the contact link');
+
+// ---- The rate line and the countdown --------------------------------------------------------------------------------------
+$rig = new Rig();
+$rig->invoice(136);
+$html = $rig->html(136);
+$view = $rig->pageData($html);
+assertTrue($view['refreshes'] === true && str_contains($html, 'id="bsv-pay-rate">1 BSV = 14.00 USD</div>') && !str_contains($html, 'updates in 15:00'), 'A waiting price that is set again: without JavaScript the page prints the plain rate line, no update time');
+assertTrue($view['labels']['rate_line_refresh'] === '1 BSV = :rate :currency, updates in :time' && $view['deadline'] - $view['now'] === 900, 'The script gets the rate line with the update time and the 15:00 countdown');
+$script = callPrivate(Payment_Adapter_Bitcoinsv::class, 'script');
+assertTrue(str_contains($script, "rate.textContent = view.rate ? String((view.refreshes && counting ? L.rate_line_refresh : L.rate_line) || '')") && str_contains($script, "render(data, '');\n  setInterval(tick, 1000);"), 'The script switches to the rate line with the update time as soon as the page loads');
+assertTrue(str_contains($html, '<div id="bsv-pay-countdown" class="small text-muted mt-2"></div>'), 'No separate countdown line on such a row');
+$rig->pay($rig->row(136)['address'], 30_000_000, false);
+$rig->advance(61);
+$html = $rig->html(136);
+$view = $rig->pageData($html);
+assertTrue($view['state'] === 'partial' && $view['refreshes'] === false && str_contains($html, 'id="bsv-pay-rate">1 BSV = 14.00 USD</div>') && str_contains($html, 'This invoice will expire in ' . sprintf('%02d:%02d', intdiv($view['deadline'] - $view['now'], 60), ($view['deadline'] - $view['now']) % 60)), 'A partial row: the plain rate line and the expiry countdown');
+$rig = new Rig();
+$rig->invoice(137);
+$rig->html(137);
+$rig->store->insertOutput(['bsv_invoice_id' => (int) $rig->row(137)['id'], 'txid' => hash('sha256', 'gone'), 'vout' => 0, 'sats' => 5, 'first_seen_at' => $rig->now, 'prev_check_at' => null,
+    'last_seen_at' => $rig->now, 'present' => 0, 'height' => null, 'block_time' => null, 'created_at' => '', 'updated_at' => '']);
+$rig->advance(30);
+$html = $rig->html(137);
+$view = $rig->pageData($html);
+assertTrue($view['state'] === 'waiting' && $view['refreshes'] === false && str_contains($html, 'id="bsv-pay-rate">1 BSV = 14.00 USD</div>') && str_contains($html, 'This invoice will expire in 14:30'), 'A waiting row with a dropped payment: the plain rate line and the expiry countdown');
+$script = callPrivate(Payment_Adapter_Bitcoinsv::class, 'script');
+assertTrue(str_contains($script, 'if (counting && view.refreshes && left === 0 && zeroFor !== view.deadline) { zeroFor = view.deadline; poll(\'\'); }'), 'The page checks at once when the countdown of a price that is set again ends');
+
+// ---- The address-only QR code -----------------------------------------------------------------------------------------------
+$rig = new Rig();
+$rig->invoice(138);
+$html = $rig->html(138);
+$view = $rig->pageData($html);
+assertEquals(Payment_Adapter_Bitcoinsv_Qr::bits($view['address']), $view['qr_address'], 'qr_address is the QR code of the bare address');
+assertEquals(Payment_Adapter_Bitcoinsv_Qr::bits($view['uri']), $view['qr'], 'qr stays the QR code of the payment link');
+assertTrue(str_contains($html, 'data-bsv-qr="address" aria-pressed="false" aria-label="Show QR Code without value">ADDRESS</button>'), 'An ADDRESS button');
+assertTrue(str_contains($html, 'class="btn btn-outline-secondary active" data-bsv-qr="amount" aria-pressed="true" aria-label="Show QR Code with value">WITH AMOUNT</button>'), 'A WITH AMOUNT button, active first');
+$poll = $rig->poll(138);
+assertTrue($poll['qr'] !== null && $poll['qr_address'] !== null, 'The status answer carries both QR codes');
+$rig->advance(1000);
+$poll = $rig->poll(138);
+assertTrue($poll['state'] === 'expired' && $poll['qr'] === null && $poll['qr_address'] === null, 'No address shown: no QR code of either kind');
+$card = callPrivate($rig->adapter, 'renderCard', $poll, $rig->row(138), '0138');
+assertTrue(str_contains($card, 'id="bsv-pay-qr-switch" class="btn-group btn-group-sm mb-2" role="group" hidden'), 'No address shown: the switch is hidden');
+
+// ---- The contact link on every state ----------------------------------------------------------------------------------------
+$pages = [['waiting', 'waiting'], ['expired', 'expired'], ['partial', 'partial'], ['seen', 'seen'], ['seen', 'finalizing'], ['paid', 'paid'],
+    ['closed', 'closed_paid'], ['closed', 'closed_other'], ['closed', 'closed_short'], ['closed', 'closed_late'], ['expired', 'invoice_expired'],
+    ['not_ready', 'not_ready_rate'], ['unavailable', 'unavailable']];
+foreach ([['name' => 'Example Shop', 'email' => 'billing@example.test'], ['name' => 'Example Shop', 'email' => '']] as $company) {
+    $rig = new Rig();
+    $rig->system->company = $company;
+    foreach ($pages as [$state, $msg]) {
+        $card = callPrivate($rig->adapter, 'renderCard', callPrivate($rig->adapter, 'plainView', $state, $msg), null, '0042');
+        $has = str_contains($card, '<a id="bsv-pay-contact" href="mailto:billing@example.test">Contact us</a>');
+        assertTrue($company['email'] !== '' ? $has && substr_count($card, 'bsv-pay-contact') === 1 : !str_contains($card, 'bsv-pay-contact'), ($company['email'] !== '' ? 'With' : 'Without') . " a company email, {$msg}: " . ($company['email'] !== '' ? 'one Contact us link' : 'no link'));
+    }
+}
+
+// ---- Amounts with the decimals of the currency ----------------------------------------------------------------------------
+foreach ([['JPY', 1500.0, 2000.4, '1500', '2000'], ['KWD', 3.5, 4.25, '3.500', '4.250'], ['USD', 10.0, 14.0, '10.00', '14.00']] as [$cur, $total, $rate, $fiat, $shown]) {
+    $rig = new Rig();
+    $rig->setRate($rate, $cur);
+    $rig->invoice(139, $total, ['currency' => $cur]);
+    $html = $rig->html(139);
+    $view = $rig->pageData($html);
+    assertTrue($view['fiat_total'] === $fiat && $view['rate'] === $shown, "{$cur}: the total {$fiat} and the rate {$shown}");
+    assertTrue(str_contains($html, '>' . $fiat . ' ' . $cur . '<') && str_contains($html, 'id="bsv-pay-rate">1 BSV = ' . $shown . ' ' . $cur . '</div>'), "{$cur}: the card shows {$fiat} {$cur} and the rate line with the same decimals");
+}
+
+// ---- No cap on the number of payments to one address --------------------------------------------------------------------------
+$rig = new Rig();
+$rig->invoice(150);
+$rig->html(150);
+$addr = $rig->row(150)['address'];
+for ($i = 0; $i < 250; $i++) {
+    $rig->chain->addTx([[$addr, 285_715]], $rig->chain->tip + 1, $rig->now);
+}
+$rig->chain->tip++;
+$rig->cache->deleteItem('bsv_gateway.tip.main');
+for ($i = 0; $i < 15 && $rig->row(150)['state'] === 'open'; $i++) {
+    $rig->advance(25);
+    $rig->poll(150);
+}
+assertEquals(250, count($rig->store->listOutputs((int) $rig->row(150)['id'])), '250 payments to one address: all are recorded, over several checks');
+assertTrue($rig->row(150)['state'] === 'paid' && $rig->db->models['Invoice'][150]->status === 'paid', 'The invoice settles');
+assertTrue(array_filter($rig->logger->lines, static fn (string $l): bool => str_contains($l, 'outputs. Check it by hand')) === [], 'No review and no log line about the number of outputs');
 
 // ---- Log line when no provider answers a cron pass ----
 $rig = new Rig();
@@ -650,7 +820,7 @@ $fresh = static function (): Rig {
 
     return $rig;
 };
-$offLines = static fn (Rig $rig): int => count(array_filter($rig->logger->lines, static fn (string $l): bool => str_contains($l, 'the companion module is not active')));
+$offLines = static fn (Rig $rig): int => count(array_filter($rig->logger->lines, static fn (string $l): bool => str_contains($l, 'automatic companion-module install failed')));
 $extOf = static fn (Rig $rig): ?object => $rig->db->findOne('Extension', '', ['mod', 'bitcoinsv']);
 
 // (1) no row: the module is switched on
@@ -695,14 +865,10 @@ $setCopyError('could not write Service.php');
 assertTrue(callPrivate($rig->adapter, 'ensureInstalled') === false, 'Copy failed, no row: not active');
 assertEquals(null, $extOf($rig), 'Copy failed, no row: no row is written');
 assertEquals(1, $offLines($rig), 'Copy failed, no row: one log line');
-assertTrue(in_array('error: Bitcoin SV (BSV): the companion module is not active. Activate it under Extensions or press Test setup.', $rig->logger->lines, true), 'The log line has the agreed words');
+assertTrue(in_array('error: Bitcoin SV (BSV): automatic companion-module install failed: could not write Service.php. Copy the bundled module/ folder to modules/Bitcoinsv manually.', $rig->logger->lines, true), 'The log line gives the reason and the manual copy step');
+$rig->advance(600);
 callPrivate($rig->adapter, 'ensureInstalled');
-$rig->advance(1800);
-callPrivate($rig->adapter, 'ensureInstalled');
-assertEquals(1, $offLines($rig), 'No more lines within the hour');
-$rig->advance(1801);
-callPrivate($rig->adapter, 'ensureInstalled');
-assertEquals(2, $offLines($rig), 'The line comes again after an hour');
+assertEquals(2, $offLines($rig), 'A second request 10 minutes later logs the line again');
 $setCopyError(null);
 
 // (6b) the file copy failed but the module is installed
@@ -712,7 +878,7 @@ $setCopyError('could not write Service.php');
 assertTrue(callPrivate($rig->adapter, 'ensureInstalled') === true && $extOf($rig)->version === '1.0.0', 'Copy failed, module installed: active, the row is left alone');
 $setCopyError(null);
 
-// A failing database: logged once an hour, not thrown
+// A failing database: logged, not thrown
 $rig = $fresh();
 $rig->di['db'] = new class {
     public function findOne(): never

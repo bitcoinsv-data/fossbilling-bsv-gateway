@@ -10,6 +10,10 @@ declare(strict_types=1);
 if (!class_exists('Pimple\Container')) {
     eval('namespace Pimple; class Container implements \ArrayAccess { private array $v = []; public function offsetExists($k): bool { return isset($this->v[$k]); } public function offsetGet($k): mixed { return $this->v[$k]; } public function offsetSet($k, $val): void { $this->v[$k] = $val; } public function offsetUnset($k): void { unset($this->v[$k]); } }');
 }
+if (!class_exists('Symfony\Component\Intl\Currencies')) {
+    // The two calls of Symfony's currency list the gateway makes, for a few currencies.
+    eval('namespace Symfony\Component\Intl; class Currencies { private const DIGITS = [\'USD\' => 2, \'EUR\' => 2, \'GBP\' => 2, \'CHF\' => 2, \'JPY\' => 0, \'KWD\' => 3]; public static function exists(string $c): bool { return isset(self::DIGITS[$c]); } public static function getFractionDigits(string $c): int { return self::DIGITS[$c] ?? 2; } }');
+}
 if (!class_exists('Payment_AdapterAbstract')) {
     abstract class Payment_AdapterAbstract
     {
@@ -98,6 +102,12 @@ function propertyOf(object $target, string $property): ReflectionProperty
 function setPrivate(object $target, string $property, mixed $value): void
 {
     propertyOf($target, $property)->setValue($target, $value);
+}
+
+/** Sets a private static property of a class. */
+function setStatic(string $class, string $property, mixed $value): void
+{
+    (new ReflectionProperty($class, $property))->setValue(null, $value);
 }
 
 function getPrivate(object $target, string $property): mixed
@@ -451,9 +461,15 @@ class FakeStore extends Payment_Adapter_Bitcoinsv_Store
     public bool $schema = false;
     public int $schemaCalls = 0;
 
+    /** When set, ensureSchema() fails with this message. */
+    public ?string $failSchema = null;
+
     public function ensureSchema(): void
     {
         $this->schemaCalls++;
+        if ($this->failSchema !== null) {
+            throw new RuntimeException($this->failSchema);
+        }
         $this->schema = true;
     }
 
@@ -695,6 +711,17 @@ class FakeSystem
     public array $params = [];
     public bool $throws = false;
     public ?string $cron = null;
+    /** The company settings: name, email and the others. */
+    public array $company = [];
+
+    public function getCompany(): array
+    {
+        if ($this->throws) {
+            throw new RuntimeException('system service down');
+        }
+
+        return $this->company;
+    }
 
     public function getParamValue(string $key, mixed $default = null): mixed
     {
@@ -984,12 +1011,15 @@ class Rig
             if (!$this->cgRate) {
                 return [503, ''];
             }
-            $cur = strtolower(preg_match('/vs_currencies=([a-z]+)/', $url, $m) ? $m[1] : 'usd');
-            if (isset($this->rates[strtoupper($cur)])) {
-                return [200, json_encode(['bitcoin-cash-sv' => [$cur => $this->rates[strtoupper($cur)]]])];
+            $list = preg_match('/vs_currencies=([a-z,]+)/', $url, $m) ? explode(',', $m[1]) : ['usd'];
+            $prices = [];
+            foreach ($list as $cur) {
+                if (isset($this->rates[strtoupper($cur)])) {
+                    $prices[$cur] = $this->rates[strtoupper($cur)];
+                }
             }
 
-            return [200, '{}'];
+            return [200, $prices === [] ? '{}' : json_encode(['bitcoin-cash-sv' => $prices])];
         });
         // BananaBlocks first for its seven currencies, with a fresh updated_at, 400 for the others.
         $this->http->route('GET', 'bananablocks.com/api/v1/exchangerate', function (string $url) {

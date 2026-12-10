@@ -33,12 +33,14 @@ class Admin extends \FOSSBilling\Api\AbstractApi
         }
         $gateway = $gatewayId > 0 ? $this->di['db']->findOne('PayGateway', 'id = ? AND gateway = ?', [$gatewayId, 'Bitcoinsv']) : null;
         if (!$gateway) {
-            return ['error' => ['Save the gateway first, then press Test setup.'], 'checks' => []];
+            return ['error' => ['Click Update Gateway to save settings and then hit Test Setup'], 'checks' => []];
         }
         $config = json_decode((string) $gateway->config, true);
         $field = !empty($gateway->test_mode) ? 'tpub' : 'xpub';
         if (!is_array($config) || trim((string) ($config[$field] ?? '')) === '') {
-            return ['error' => ['The ' . $field . ' is not set. Paste it, click Update Gateway, then press Test setup.'], 'checks' => []];
+            $label = $field === 'tpub' ? 'Test account extended public key (tpub)' : 'Account extended public key (xpub)';
+
+            return ['error' => [$label . ' is not set. Please enter your ' . $label . ' and hit Update Gateway to save changes'], 'checks' => []];
         }
 
         try {

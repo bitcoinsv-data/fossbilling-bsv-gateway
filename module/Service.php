@@ -71,7 +71,7 @@ class Service implements InjectionAwareInterface
         $di = $event->getDi();
         try {
             if (!self::loadAdapter()) {
-                self::logHourly($di, 'bsv_gateway.cron.noadapter', 'info', 'Bitcoin SV (BSV): the payment gateway is not installed. The cron check was skipped.');
+                self::logLine($di, 'info', 'Bitcoin SV (BSV): the payment gateway is not installed. The cron check was skipped.');
 
                 return;
             }
@@ -85,31 +85,19 @@ class Service implements InjectionAwareInterface
                 try {
                     self::adapterFor($di, $row)->recheckPending();
                 } catch (\Throwable $e) {
-                    self::logHourly($di, 'bsv_gateway.cron.fail.' . (int) $row->id, 'error', 'Bitcoin SV (BSV): the cron check failed: ' . $e->getMessage());
+                    self::logLine($di, 'error', 'Bitcoin SV (BSV): the cron check failed: ' . $e->getMessage());
                 }
             }
         } catch (\Throwable $e) {
-            self::logHourly($di, 'bsv_gateway.cron.fail', 'error', 'Bitcoin SV (BSV): the cron check failed: ' . $e->getMessage());
+            self::logLine($di, 'error', 'Bitcoin SV (BSV): the cron check failed: ' . $e->getMessage());
         }
     }
 
     /**
-     * Writes one line to FOSSBilling's log, at most once an hour for the same key.
+     * Writes one line to FOSSBilling's log, on every run.
      */
-    private static function logHourly(\Pimple\Container $di, string $key, string $level, string $message): void
+    private static function logLine(\Pimple\Container $di, string $level, string $message): void
     {
-        try {
-            $cache = $di['cache'];
-            $item = $cache->getItem($key);
-            if ($item->isHit()) {
-                return;
-            }
-            $item->set(1);
-            $item->expiresAfter(3600);
-            $cache->save($item);
-        } catch (\Throwable) {
-            // Without the cache every line is written.
-        }
         try {
             $di['logger']->{$level}($message);
         } catch (\Throwable) {

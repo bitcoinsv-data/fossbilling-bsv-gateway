@@ -24,7 +24,15 @@ assertEquals(['enabled' => true, 'test_mode' => true], $cfg['form']['tpub'][1]['
 assertEquals('Note: Never enter a seed phrase or private key, the Bitcoin SV (BSV) gateway never asks you to.', $cfg['form']['xpub'][1]['description'], 'xpub help is one sentence');
 assertTrue(!str_contains($cfg['form']['xpub'][1]['description'], 'store') && !str_contains($cfg['form']['xpub'][1]['description'], 'gap limit'), 'xpub help has no store-only or gap limit text');
 assertEquals('Policy Speed', $cfg['form']['policy_speed'][1]['label'], 'Speed label');
-assertEquals(['SPEED_MEDIUM' => 'Medium Speed', 'SPEED_HIGH' => 'High Speed', 'SPEED_LOW' => 'Low Speed', 'SPEED_LOWMEDIUM' => 'Low Medium Speed'], $cfg['form']['policy_speed'][1]['multiOptions'], 'Speed choices and values, the default first');
+assertEquals(['SPEED_MEDIUM' => 'Medium Speed', 'SPEED_LOW' => 'Low Speed', 'SPEED_LOWMEDIUM' => 'Low Medium Speed'], $cfg['form']['policy_speed'][1]['multiOptions'], 'Speed choices and values, the default first, no High Speed');
+assertTrue(str_contains($cfg['description'], '<a href="https://www.coingecko.com" target="_blank" rel="noopener noreferrer"><p class="mt-1 mb-0">Powered by CoinGecko</p></a>'), 'The settings description credits CoinGecko with a link');
+setStatic($A, 'gmpLoaded', false);
+$noGmp = $A::getConfig()['description'];
+setStatic($A, 'gmpLoaded', null);
+assertTrue(str_contains($noGmp, 'alert-danger') && str_contains($noGmp, "Bitcoin SV (BSV) requires PHP's GMP extension. Learn more about it <a href=\"https://www.php.net/manual/en/book.gmp.php\" target=\"_blank\">here</a>."), 'GMP missing: a red notice with a link on the settings page');
+setStatic($A, 'gmpLoaded', true);
+assertTrue(!str_contains($A::getConfig()['description'], 'GMP'), 'GMP loaded: no notice');
+setStatic($A, 'gmpLoaded', null);
 assertEquals('Underpayment Tolerance (%)', $cfg['form']['underpayment_tolerance_pct'][1]['label'], 'Tolerance label');
 assertEquals('Percentage of invoice total by which an underpayment is still accepted (e.g. 2 = accept if paid ≥98%). Set to 0 to require exact amount.', $cfg['form']['underpayment_tolerance_pct'][1]['description'], 'Tolerance help');
 assertTrue(!str_contains(json_encode($cfg['form']), 'rate_source') && !str_contains(json_encode($cfg['form']), 'api_key') && !str_contains(json_encode($cfg['form']), 'start_index') && !str_contains(json_encode($cfg['form']), 'chain_'), 'No rate source, key, start index or data service setting');
@@ -44,7 +52,7 @@ assertEquals(Rig::XPUB, callPrivate(new $A($ok + ['tpub' => $tpubKey]), 'xpub'),
 $legacy = new $A($ok + ['start_index' => '999', 'chain_provider' => 'bananablocks', 'chain_fallback' => '0', 'woc_api_key' => 'k', 'bananablocks_api_key' => 'k', 'bitails_api_key' => 'k', 'rate_source' => 'whatsonchain', 'rate_fallback' => 'coingecko', 'min_confirmations' => '0']);
 assertEquals(1, getPrivate($legacy, 'minConfirmations'), 'Settings saved by 1.0.4 and removed since are ignored');
 foreach (['-1', '101', 'abc', '-0.5', '100.1'] as $bad) {
-    assertThrows(fn () => new $A($ok + ['underpayment_tolerance_pct' => $bad]), 'The underpayment tolerance must be a number from 0 to 100.', "Tolerance {$bad} refused", 4003);
+    assertThrows(fn () => new $A($ok + ['underpayment_tolerance_pct' => $bad]), 'The "Bitcoin SV (BSV)" payment gateway is not fully configured. Please configure the Underpayment Tolerance (%)', "Tolerance {$bad} refused with the core configuration error", 4003);
 }
 foreach (['0', '5', '100', '1.5', ''] as $good) {
     new $A($ok + ['underpayment_tolerance_pct' => $good]);
@@ -53,9 +61,9 @@ assertTrue(true, 'Tolerance 0, 5, 100, 1.5 and blank accepted');
 assertEquals(0.0, getPrivate(new $A($ok), 'tolerancePct'), 'A blank tolerance means 0');
 assertEquals(0.0, getPrivate(new $A($ok + ['underpayment_tolerance_pct' => '  ']), 'tolerancePct'), 'A tolerance of spaces means 0');
 assertEquals(2.0, getPrivate(new $A($ok + ['underpayment_tolerance_pct' => '2']), 'tolerancePct'), 'A saved tolerance is kept');
-assertThrows(fn () => new $A($ok + ['policy_speed' => 'SPEED_FAST']), 'Required confirmations must be 0, 1, 2 or 6.', 'Unknown speed refused', 4004);
-assertThrows(fn () => new $A($ok + ['policy_speed' => '2']), 'Required confirmations must be 0, 1, 2 or 6.', 'A plain number is not a speed', 4004);
-foreach (['' => 1, 'SPEED_MEDIUM' => 1, 'SPEED_HIGH' => 0, 'SPEED_LOWMEDIUM' => 2, 'SPEED_LOW' => 6] as $speed => $count) {
+assertThrows(fn () => new $A($ok + ['policy_speed' => 'SPEED_FAST']), 'The "Bitcoin SV (BSV)" payment gateway is not fully configured. Please configure the Policy Speed', 'Unknown speed refused with the core configuration error', 4001);
+assertThrows(fn () => new $A($ok + ['policy_speed' => '2']), 'Please configure the Policy Speed', 'A plain number is not a speed', 4001);
+foreach (['' => 1, 'SPEED_MEDIUM' => 1, 'SPEED_HIGH' => 1, 'SPEED_LOWMEDIUM' => 2, 'SPEED_LOW' => 6] as $speed => $count) {
     assertEquals($count, getPrivate(new $A($ok + ['policy_speed' => $speed]), 'minConfirmations'), "Speed '{$speed}' needs {$count} confirmations");
 }
 $legacy = new $A($ok + ['quote_secret' => 'old-value']);
@@ -67,14 +75,20 @@ $rig->invoice(1, 10.0, ['status' => 'paid']);
 $rig->invoice(2, 10.0, ['status' => 'canceled']);
 $rig->invoice(3, 0.0);
 $html = $rig->html(1);
-assertTrue(str_contains($html, 'This invoice is already paid.') && $rig->http->log === [], 'Paid invoice: message, no API call');
+assertTrue(str_contains($html, 'Invoice Paid') && str_contains($html, 'This invoice is paid.') && $rig->http->log === [], 'Paid invoice: message, no API call');
 assertTrue(str_contains($rig->html(2), 'This invoice can no longer be paid.') && $rig->http->log === [] && $rig->store->invoices === [], 'Canceled invoice: message, no API call, no address');
-assertThrows(fn () => $rig->adapter->getHtml(null, 1, true), 'do not support subscriptions', 'Subscriptions refused', 7304);
 $zero = $rig->html(3);
 assertTrue(str_contains($zero, 'This invoice is not awaiting payment.') && $rig->http->log === [] && $rig->store->invoices === [], 'Zero total: a plain message, no API call, no address');
 assertTrue(!str_contains($zero, 'bsv-pay-details" ') || str_contains($zero, 'id="bsv-pay-details" hidden'), 'Zero total: no payment details');
 assertEquals(0, (int) $rig->pageData($zero)['retry_in'], 'Zero total: no retry');
 assertEquals('unavailable', $rig->pageData($zero)['state'], 'Zero total: no address and no QR');
+
+// getHtml: a subscription invoice gets the one-time payment page
+$rig = new Rig();
+$rig->invoice(4);
+$sub = $rig->adapter->getHtml(null, 4, true);
+assertEquals('waiting', $rig->pageData($sub)['state'], 'Subscription invoice: the normal payment page, no error');
+assertTrue($rig->pageData($sub)['address'] !== null, 'Subscription invoice: the page shows an address');
 
 // getHtml: unpaid, first address
 $rig = new Rig();
@@ -334,38 +348,21 @@ $rig->advance(241);
 $rig->poll(80);
 assertEquals(0, (int) $rig->row(80)['check_errors'], 'Recovery resets the error count');
 
-// ---- Exchange rate source: quote_source and the CoinGecko attribution -------------------------------------------------
-$attrOf = static function (string $html): string {
-    return preg_match('#<div id="bsv-pay-attr"[^>]*>.*?</div>#s', $html, $m) === 1 ? $m[0] : '';
-};
-
+// ---- Exchange rate source: quote_source; the CoinGecko credit is on the settings page, not on the payment page --------
 $rig = new Rig();
 $rig->cgRate = false;
 $rig->invoice(70);
 $html = $rig->html(70);
 assertEquals('bananablocks', $rig->row(70)['quote_source'], 'CoinGecko gives no price: a new quote stores BananaBlocks as its source');
-$attr = $attrOf($html);
-assertTrue($attr !== '' && str_contains($attr, ' hidden') && str_contains($attr, 'display:none'), 'BananaBlocks source: the attribution element is present but hidden');
-assertEquals(1, substr_count($attr, 'style='), 'The hidden attribution element has one style attribute');
-assertEquals(null, $rig->pageData($html)['powered_by'], 'BananaBlocks source: powered_by is null');
-assertEquals(1, substr_count($html, 'id="bsv-pay-attr"'), 'One attribution element only');
+assertTrue(!str_contains($html, 'bsv-pay-attr') && !str_contains($html, 'Powered by'), 'BananaBlocks source: no credit on the page');
 
 $rig = new Rig();
 $rig->invoice(71);
 $html = $rig->html(71);
 assertEquals('coingecko', $rig->row(71)['quote_source'], 'A new quote stores CoinGecko as its source, the first one asked');
-$attr = $attrOf($html);
-assertTrue($attr !== '' && !str_contains($attr, 'hidden') && !str_contains($attr, 'display:none'), 'CoinGecko source: the attribution is visible');
-assertTrue(str_contains($attr, 'Powered by <a href="https://www.coingecko.com"') && str_contains($attr, '>CoinGecko</a>'), 'The attribution reads Powered by CoinGecko and links to coingecko.com');
-assertTrue(str_contains($attr, 'rel="noopener noreferrer"') && str_contains($attr, 'target="_blank"'), 'The attribution link opens safely in a new tab');
-assertTrue(str_contains($attr, 'font-size:14px') && !str_contains($attr, 'small') && !str_contains($attr, 'text-muted'), 'The attribution is 14 px and not muted or small');
-assertEquals(1, substr_count($html, 'id="bsv-pay-attr"'), 'One attribution element only, also with CoinGecko');
-assertEquals('coingecko', $rig->pageData($html)['powered_by'], 'CoinGecko source: powered_by is coingecko');
-assertTrue(str_contains($html, "show(\$('bsv-pay-attr'), v.powered_by === 'coingecko');"), 'The page script shows or hides the attribution on every update');
-assertEquals('coingecko', $rig->poll(71)['powered_by'], 'The status answer carries powered_by');
+assertTrue(!str_contains($html, 'bsv-pay-attr') && !str_contains($html, 'Powered by') && !str_contains($html, 'powered_by'), 'CoinGecko source: no credit and no powered_by on the page');
+assertTrue(!array_key_exists('powered_by', $rig->pageData($html)) && !array_key_exists('powered_by', $rig->poll(71)), 'The view and the status answer carry no powered_by');
 assertTrue(!str_contains($html, 'api.coingecko.com'), 'The page never calls the CoinGecko API');
-// The attribution sits directly after the rate line, inside the payment details
-assertTrue(preg_match('#id="bsv-pay-rate">[^<]*</div><div id="bsv-pay-attr"#', $html) === 1, 'The attribution follows the rate line');
 
 // No price source: the page waits, also for a currency only CoinGecko could serve
 $rig = new Rig();
@@ -374,7 +371,6 @@ $rig->rates = [];
 $html = $rig->html(72);
 $view = $rig->pageData($html);
 assertTrue($view['state'] === 'not_ready' && $view['msg'] === 'not_ready_rate' && $view['address'] === null && !str_contains($html, Rig::ADDR0), 'CHF without a price: preparing, no address');
-assertEquals(null, $view['powered_by'], 'No price: no attribution');
 assertEquals(0, $rig->http->count('bananablocks.com/api/v1/exchangerate'), 'CHF never asks BananaBlocks');
 assertTrue(count(array_filter($rig->logger->lines, static fn (string $l): bool => str_contains($l, 'no exchange rate source has a BSV price in CHF'))) === 1, 'The missing price is logged once');
 $rig->rates = ['CHF' => 12.0];
@@ -382,7 +378,7 @@ $rig->setRate(12.0, 'CHF');
 $rig->advance(61);
 $html = $rig->html(72);
 assertEquals('coingecko', $rig->row(72)['quote_source'], 'A currency BananaBlocks does not list is priced by CoinGecko');
-assertTrue(str_contains($html, Rig::ADDR0) && !str_contains($attrOf($html), 'hidden'), 'CHF with a CoinGecko price: address and attribution shown');
+assertTrue(str_contains($html, Rig::ADDR0), 'CHF with a CoinGecko price: address shown');
 
 // The schema key moved to v3 so that a shop that updates adds quote_source
 assertTrue(str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), 'bsv_gateway.schema.v5') && !str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), 'bsv_gateway.schema.v3'), 'The schema cache key is v5');

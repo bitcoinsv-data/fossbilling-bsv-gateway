@@ -31,10 +31,10 @@ function confirmTx(Rig $rig, string $txid): void
 $outputs = [];
 for ($i = 0; $i < 199; $i++) {
     $seen = 1000 + 840 * ($i + 1);
-    $outputs[] = rout(1, $seen, 100);
+    $outputs[] = rout(1, $seen, 100, $seen - 60);
 }
 $last = 1000 + 46 * 3600;
-$outputs[] = rout(990_000, $last, 100);
+$outputs[] = rout(990_000, $last, 100, $last - 60);
 $r = rev($outputs);
 assertTrue(!$r['paid'] && $r['state'] === 'short' && $r['deadline'] === 1900, 'Tiny payments do not keep the price alive: the deadline never moves, and a payment 46 hours later is late');
 
@@ -64,7 +64,7 @@ for ($i = 0; $i < 3; $i++) {
     pollLater($rig, 202, 130);
 }
 $r = pollLater($rig, 202, 130);
-assertTrue($r['state'] === 'closed' && $r['outcome'] === 'late' && creditsOf($rig) === 0, 'The plugin sees a payment only when it checks: first seen after the deadline and the slack, it is Paid late');
+assertTrue($r['state'] === 'paid' && creditsOf($rig) === 1, 'An outage of the history call across the deadline: the payment found by the first good check after it is on time');
 $rig = new Rig();
 $a = openInvoice($rig, 212);
 $rig->advance(880);
@@ -74,15 +74,30 @@ $rig->pay($a, Q_SATS, true);
 $rig->chain->failNext('history', '404', 1);
 pollLater($rig, 212, 130);
 $r = pollLater($rig, 212, 130);
-assertTrue($r['state'] === 'paid' && creditsOf($rig) === 1, 'A short outage of the history call that ends inside the 300 second slack still counts as on time');
+assertTrue($r['state'] === 'paid' && creditsOf($rig) === 1, 'A short outage of the history call across the deadline still counts as on time');
+// A payment that arrives after a good check past the deadline is Paid late
+$rig = new Rig();
+$a = openInvoice($rig, 222);
+$rig->advance(880);
+$rig->poll(222);
+$rig->advance(130);
+$rig->poll(222);
+$rig->advance(10);
+$rig->pay($a, Q_SATS, true);
+$r = pollLater($rig, 222, 130);
+assertTrue($r['state'] === 'closed' && $r['outcome'] === 'late' && creditsOf($rig) === 0, 'The address was checked after the deadline without the payment: it is Paid late');
 
-// The new price button comes with the first good check after the deadline, and a click checks the address first
+// A new price is possible from the first good check after the deadline; the page asks for it by itself and the
+// request checks the address first
 $rig = new Rig();
 $a = openInvoice($rig, 203);
+$html = $rig->html(203);
+assertTrue(!str_contains($html, 'bsv-pay-requote') && !str_contains($html, 'Get a new price'), 'No new price button on the page');
+assertTrue(str_contains($html, "if (v.can_requote && action !== 'requote') { poll('requote'); }"), 'The page sends the requote request by itself, once for each answer');
 $r = $rig->poll(203);
-assertTrue($r['state'] === 'waiting' && $r['can_requote'] === false, 'Inside the window: no new price button');
+assertTrue($r['state'] === 'waiting' && $r['can_requote'] === false && $r['refreshes'] === true, 'Inside the window: no new price yet, the price is one that is set again');
 $r = pollLater($rig, 203, 1000);
-assertTrue($r['state'] === 'expired' && $r['can_requote'] === true && $r['msg'] === 'expired', 'First good check after the deadline: the button comes at once');
+assertTrue($r['state'] === 'expired' && $r['can_requote'] === true && $r['msg'] === 'expired', 'First good check after the deadline: a new price is possible at once');
 $quote = (int) $rig->row(203)['quote_sats'];
 $rig->setRate(15.0);
 $rig->advance(21);
@@ -101,7 +116,7 @@ $quote = (int) $rig->row(213)['quote_sats'];
 $rig->setRate(15.0);
 $r = $rig->poll(213, ['bsv_action' => 'requote']);
 assertEquals($quote, (int) $rig->row(213)['quote_sats'], 'A payment found by the check on click keeps the old price');
-assertTrue($r['can_requote'] === false, 'No button once a payment is recorded');
+assertTrue($r['can_requote'] === false, 'No new price once a payment is recorded');
 // Requote and tokenless calls make no chain calls when they cannot do anything
 $rig = new Rig();
 $a = openInvoice($rig, 204);
@@ -127,6 +142,8 @@ assertTrue($rig->http->count('/addresses/history/all') - $calls <= 1, 'Many requ
 // Money that arrives long after the price expired is not settled
 $rig = new Rig(['underpayment_tolerance_pct' => '1']);
 $a = openInvoice($rig, 205);
+$rig->advance(1000);
+$rig->recheck();
 $rig->advance(3 * 86400);
 $rig->pay($a, Q_SATS, true);
 $r = $rig->poll(205);
