@@ -5,6 +5,6 @@
   "description": "Checks pending Bitcoin SV (BSV) payments on FOSSBilling's cron job and answers the status requests of the payment page.",
   "author": "BSV Data",
   "license": "Apache-2.0",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "minimum_fossbilling_version": "0.8.9"
 }

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1 (2026-12-10)
+
+- The gateway icon now uses the official Bitcoin SV logo.
+
 ## 1.2.0 (2026-12-10)
 
 - High Speed is removed, as in BTCPay Server. A saved High Speed now works as Medium Speed: a payment is marked paid after 1 confirmation, also a payment that was waiting when you updated. The setting shows Medium Speed.
