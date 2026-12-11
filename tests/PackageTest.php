@@ -39,7 +39,7 @@ assertEquals('Apache-2.0', $manifest['license'], 'Manifest license');
 assertEquals('>=8.3', $manifest['requires']['php'], 'Manifest requires PHP 8.3');
 assertEquals('https://github.com/bitcoinsv-data/fossbilling-bsv-gateway', $manifest['homepage_url'], 'Manifest points homepage_url at the repository');
 assertEquals('Accept Bitcoin SV (BSV) payments on FOSSBilling invoices, straight into your own wallet.', $manifest['description'], 'Directory description');
-assertEquals('1.2.1', $manifest['version'], 'Version 1.2.1');
+assertEquals('1.2.2', $manifest['version'], 'Version 1.2.2');
 $composer = json_decode((string) file_get_contents(dirname(__DIR__) . '/composer.json'), true);
 assertEquals($manifest['description'], $composer['description'], 'composer.json carries the same description');
 $moduleManifest = json_decode((string) $zip->getFromName('module/manifest.json'), true);

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.2 (2026-12-11)
+
+- Tidier code comments and test names. No change in behaviour.
+
 ## 1.2.1 (2026-12-10)
 
 - The gateway icon now uses the official Bitcoin SV logo.
