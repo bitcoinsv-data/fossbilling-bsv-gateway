@@ -1,0 +1,31 @@
+{
+    "name": "bitcoinsv-data/fossbilling-bsv-gateway",
+    "description": "Accept Bitcoin SV (BSV) payments on FOSSBilling invoices, straight into your own wallet.",
+    "type": "library",
+    "license": "Apache-2.0",
+    "keywords": [
+        "fossbilling",
+        "bitcoinsv",
+        "bsv",
+        "payment-gateway",
+        "xpub"
+    ],
+    "homepage": "https://github.com/bitcoinsv-data/fossbilling-bsv-gateway",
+    "authors": [
+        {
+            "name": "BSV Data"
+        }
+    ],
+    "require": {
+        "php": ">=8.3",
+        "ext-gmp": "*"
+    },
+    "autoload": {
+        "classmap": [
+            "Bitcoinsv.php"
+        ]
+    },
+    "scripts": {
+        "test": "php tests/run.php"
+    }
+}
