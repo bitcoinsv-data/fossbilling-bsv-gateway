@@ -59,6 +59,8 @@ class Payment_Adapter_Bitcoinsv
     private const PAGE_RECHECK_MIN_AGE = 10;
     private const ACTION_RECHECK_MIN_AGE = 5;
     private const MAX_NEW_TXIDS_PER_CHECK = 20;
+    /** Transaction ids listed in one invoice note. */
+    private const NOTE_TXIDS = 40;
     private const BATCH_MAX_ROWS = 100;
     private const BATCH_CHUNK = 20;
     private const BATCH_MIN_INTERVAL = 60;
@@ -74,6 +76,7 @@ class Payment_Adapter_Bitcoinsv
     /** The Paid late, Paid partial and Invalid statuses shown to the merchant. */
     private const LATE_TEXT = 'Paid late: full payment arrived after the price expired. The invoice stays unpaid until you take action.';
     private const PARTIAL_TEXT = 'Paid partial: the detected payments total less than the requested amount.';
+    private const CREDIT_TEXT = 'The invoice was already paid; this payment is kept as the client\'s credit. Send it back from your wallet if they ask.';
     private const INVALID_TEXT = 'Invalid: a fully paid invoice did not meet its settlement conditions within the configured monitoring period. Verify the payment independently before changing the status or refunding it.';
     /** Policy Speed choice => confirmations. */
     private const POLICY_SPEEDS = ['SPEED_MEDIUM' => 1, 'SPEED_LOWMEDIUM' => 2, 'SPEED_LOW' => 6];
@@ -81,6 +84,8 @@ class Payment_Adapter_Bitcoinsv
     private const LEGACY_SPEEDS = ['SPEED_HIGH' => 'SPEED_MEDIUM'];
 
     private ?Payment_Adapter_Bitcoinsv_Store $store = null;
+    /** @var array<int, array<string, ?int>> what the check that runs now found: invoice row id => txid => block height */
+    private array $found = [];
     /** @var array<string, Payment_Adapter_Bitcoinsv_Api> */
     private array $apis = [];
     private ?\Closure $clock = null;
@@ -758,6 +763,7 @@ HTML;
         return number_format($amount, $fractionDigits, '.', '');
     }
 
+    /** The key of an open payment page to the status of its invoice. The address is empty for a page that shows none yet. */
     private function statusToken(int $invoiceId, string $address): string
     {
         $salt = class_exists('FOSSBilling\Config') ? (string) \FOSSBilling\Config::getProperty('info.salt', '') : '';
@@ -794,40 +800,61 @@ HTML;
     public function getHtml($api_admin, int $invoice_id, bool $subscription): string
     {
         $active = $this->ensureInstalled();
-        $this->store()->ensureSchema();
         $invoice = $this->di['db']->getExistingModelById('Invoice', $invoice_id);
-        $number = $this->invoiceNumber($invoice);
+        try {
+            $this->store()->ensureSchema();
+            [$view, $row] = $this->pageView($invoice, $active);
+        } catch (Payment_Adapter_Bitcoinsv_TemporaryError) {
+            // The tables are being updated by another request. The open page asks again.
+            [$view, $row] = [$this->plainView('not_ready', 'not_ready_chain'), null];
+        }
+
+        return $this->renderCard($view, $row, $this->invoiceNumber($invoice), $invoice_id);
+    }
+
+    /**
+     * What the payment page shows for an invoice: an address is given out when the invoice needs one.
+     *
+     * @return array{0: array, 1: ?array} the view, and the row of the address or null when there is none
+     */
+    private function pageView(object $invoice, bool $active): array
+    {
+        $invoiceId = (int) $invoice->id;
         $status = (string) $invoice->status;
         if ($status === 'paid') {
-            return $this->renderCard($this->plainView('closed', 'closed_paid'), null, $number);
+            return [$this->plainView('closed', 'closed_paid'), null];
         }
         if ($status !== 'unpaid') {
-            return $this->renderCard($this->plainView('closed', 'closed_other'), null, $number);
+            return [$this->plainView('closed', 'closed_other'), null];
         }
 
         $invoiceService = $this->di['mod_service']('Invoice');
         $total = (float) $invoiceService->getTotalWithTax($invoice);
         if ($total <= 0) {
-            return $this->renderCard($this->plainView('unavailable', 'zero_total'), null, $number);
+            return [$this->plainView('unavailable', 'zero_total'), null];
         }
 
         if (!$active) {
             // The companion module could not be switched on, so nothing would watch an address. Show none.
-            return $this->renderCard($this->plainView('unavailable', 'unavailable'), null, $number);
+            return [$this->plainView('unavailable', 'unavailable'), null];
         }
 
         $row = $this->issueAddress($invoice);
         if ($row === null) {
-            return $this->renderCard($this->plainView('not_ready', 'not_ready_chain'), null, $number);
+            return [$this->plainView('not_ready', 'not_ready_chain'), null];
         }
 
         $view = $this->checkRow($row, 'page');
         $row = $this->store()->findInvoiceRowById((int) $row['id']) ?? $row;
         if ($row['state'] === 'open') {
-            $locked = $this->store()->lock($this->invoiceLockName($invoice_id), 0);
+            $locked = $this->store()->lock($this->invoiceLockName($invoiceId), 0);
             if ($locked) {
                 try {
-                    if (count($this->store()->listOutputs((int) $row['id'])) === 0) {
+                    // The cron or another request can have changed both since the check.
+                    $row = $this->store()->findInvoiceRowById((int) $row['id']) ?? $row;
+                    $invoice = $this->di['db']->load('Invoice', $invoiceId) ?: null;
+                    if ($invoice !== null && (string) $invoice->status === 'unpaid' && in_array((string) $row['state'], ['open', 'expired'], true)
+                        && count($this->store()->listOutputs((int) $row['id'])) === 0) {
                         $before = $row['quote_at'] ?? null;
                         $row = $this->ensureQuote($row, $invoice, true);
                         if (($row['quote_at'] ?? null) !== $before) {
@@ -835,12 +862,12 @@ HTML;
                         }
                     }
                 } finally {
-                    $this->store()->unlock($this->invoiceLockName($invoice_id));
+                    $this->store()->unlock($this->invoiceLockName($invoiceId));
                 }
             }
         }
 
-        return $this->renderCard($view, $row, $number);
+        return [$view, $row];
     }
 
     private function plainView(string $state, string $msg): array
@@ -892,7 +919,9 @@ HTML;
             'closed_short' => $t('Payment received, amount was short'),
             'closed_short_detail' => $t('Your previous crypto payment was below the required amount and did not settle this invoice. Contact the merchant regarding the earlier payment.'),
             'closed_late' => $t('Invoice Expired'),
-            'closed_late_detail' => $t('An invoice is only valid for :minutes minutes. Return to :store if you would like to resubmit a payment.', [':minutes' => $minutes, ':store' => $store]),
+            'closed_late_detail' => $t('An invoice is only valid for :minutes minutes. This invoice was fully paid after expiration. Please contact us, so that we can fulfill your order.', [':minutes' => $minutes]),
+            'closed_unconfirmed' => $t('Invoice Expired'),
+            'closed_unconfirmed_detail' => $t('Your payment did not confirm in time. Please contact us.'),
             'paid' => $t('Payment confirmed'),
             'paid_detail' => $t('Your invoice has been paid. Taking you to your invoice.'),
             'closed_paid' => $t('Invoice Paid'),
@@ -976,7 +1005,7 @@ HTML;
         return $dir . '/api/guest/bitcoinsv/payment_status';
     }
 
-    private function renderCard(array $view, ?array $row, string $invoiceNumber): string
+    private function renderCard(array $view, ?array $row, string $invoiceNumber, int $invoiceId = 0): string
     {
         $labels = $this->labels();
         $state = (string) $view['state'];
@@ -994,12 +1023,20 @@ HTML;
         $payload['next'] = $next;
         $payload['labels'] = $labels;
         $payload['poll'] = '';
+        $address = null;
         if ($row !== null && !empty($row['address'])) {
+            $invoiceId = (int) $row['invoice_id'];
+            $address = (string) $row['address'];
+        } elseif ($state === 'not_ready' && $invoiceId > 0) {
+            // There is no address yet: the open page asks again until it gets one.
+            $address = '';
+        }
+        if ($address !== null) {
             $payload['poll'] = $this->pollPath();
             $payload['poll_body'] = [
                 'gateway_id' => $this->gatewayId(),
-                'invoice_id' => (int) $row['invoice_id'],
-                'token' => $this->statusToken((int) $row['invoice_id'], (string) $row['address']),
+                'invoice_id' => $invoiceId,
+                'token' => $this->statusToken($invoiceId, $address),
             ];
         }
 
@@ -1176,7 +1213,7 @@ HTML;
     if (el) { el.textContent = counting && !view.refreshes ? String(L.time_left || '').split(':time').join(t) : ''; }
     if (counting && view.refreshes && left === 0 && zeroFor !== view.deadline) { zeroFor = view.deadline; poll(''); }
   }
-  function stop(label) { stopped = true; clearTimeout(timer); setNote(label); }
+  function stop(label) { stopped = true; clearTimeout(timer); show($('bsv-pay-details'), false); setNote(label); }
   function schedule(sec) {
     clearTimeout(timer);
     if (!sec || sec <= 0) { return; }
@@ -1230,6 +1267,20 @@ JS;
     // Address issue, baseline, quote
     // ------------------------------------------------------------------
 
+    /**
+     * A payment to the address of this row dropped and its price ran out: the price cannot be set again, as the
+     * payment can still come back. The payment page then gets a new address, and this one stays watched.
+     */
+    private function spent(array $row): bool
+    {
+        return in_array((string) $row['state'], ['open', 'closed', 'expired', 'review'], true)
+            && (int) $row['credited'] !== 1
+            && $row['quote_at'] !== null
+            && $this->now() > (int) $row['quote_at'] + self::QUOTE_TTL
+            && $this->store()->listOutputs((int) $row['id']) !== []
+            && $this->presentOutputs((int) $row['id']) === [];
+    }
+
     private function issueAddress(object $invoice): ?array
     {
         $store = $this->store();
@@ -1238,7 +1289,7 @@ JS;
 
         $network = $this->network();
         $row = $store->findInvoiceRow($gateway, $invoiceId, $network);
-        if ($row !== null) {
+        if ($row !== null && !$this->spent($row)) {
             return $row;
         }
 
@@ -1250,9 +1301,10 @@ JS;
 
         try {
             $row = $store->findInvoiceRow($gateway, $invoiceId, $network);
-            if ($row !== null) {
+            if ($row !== null && !$this->spent($row)) {
                 return $row;
             }
+            $attempt = $row === null ? 1 : (int) $row['attempt'] + 1;
 
             $max = $store->maxIndex($fp);
             try {
@@ -1269,6 +1321,7 @@ JS;
                     'gateway_id' => $gateway,
                     'invoice_id' => $invoiceId,
                     'network' => $this->network(),
+                    'attempt' => $attempt,
                     'xpub_fp' => $fp,
                     'addr_index' => $index,
                     'address' => $address,
@@ -1279,7 +1332,7 @@ JS;
                 ]);
             } catch (\Throwable $e) {
                 $existing = $store->findInvoiceRow($gateway, $invoiceId, $network);
-                if ($existing !== null) {
+                if ($existing !== null && (int) $existing['attempt'] >= $attempt) {
                     return $existing;
                 }
                 throw $e;
@@ -1404,6 +1457,8 @@ JS;
             'quote_source' => $quoted['source'],
             'quote_at' => $now,
             'dropped_at' => null,
+            // An address that gets a price is watched, whatever the cron did in the meantime.
+            'state' => 'open',
         ]);
 
         return $store->findInvoiceRowById((int) $row['id']);
@@ -1421,7 +1476,9 @@ JS;
     {
         $store = $this->store();
         $lock = $this->invoiceLockName((int) $row['invoice_id']);
-        if (!$store->lock($lock, 0)) {
+        // A payment page that is opened twice at once: the second one waits for the address and the price of the first.
+        $wait = $mode === 'page' && ($row['state'] === 'new' || $row['quote_sats'] === null) ? 10 : 0;
+        if (!$store->lock($lock, $wait)) {
             $fresh = $store->findInvoiceRowById((int) $row['id']) ?? $row;
 
             return $this->viewFromStored($fresh, null, ['retry_in' => 5]);
@@ -1453,26 +1510,36 @@ JS;
         $store = $this->store();
         $now = $this->now();
         $row = $store->findInvoiceRowById((int) $row['id']) ?? $row;
+        unset($this->found[(int) $row['id']]);
         $invoice = $this->di['db']->load('Invoice', (int) $row['invoice_id']);
+        $before = $row;
+        $row = $this->finishSettled($row, $invoice ?: null);
+        if ($row !== $before) {
+            $invoice = $this->di['db']->load('Invoice', (int) $row['invoice_id']);
+        }
         $state = (string) $row['state'];
 
         $payable = $invoice && (string) $invoice->status === 'unpaid';
         if ($state === 'closed' && $payable && $this->presentOutputs((int) $row['id']) === []) {
             // The invoice can be paid again: open the row and start watching it.
-            $store->updateInvoiceRow((int) $row['id'], ['state' => 'open', 'watch_until' => null, 'next_check_at' => 0]);
-            $row = $store->findInvoiceRowById((int) $row['id']);
-            $state = 'open';
+            $row = $this->reopen($row);
+            $state = (string) $row['state'];
         }
         if ($state === 'paid' || $state === 'closed') {
             return $this->viewFromStored($row, $invoice);
         }
         if ($state === 'review') {
-            if ($mode === 'admin' && $payable && empty($row['outcome'])) {
-                $store->updateInvoiceRow((int) $row['id'], ['state' => 'open']);
-                $row = $store->findInvoiceRowById((int) $row['id']);
-            } else {
-                return $this->viewFromStored($row, $invoice);
+            if ($mode !== 'admin' || !$payable || !empty($row['outcome'])) {
+                return $this->viewFromStored($row);
             }
+            $row = $this->finishSettled($this->reopen($row), $invoice);
+            if (!in_array($row['state'], ['open', 'new'], true)) {
+                return $this->viewFromStored($row);
+            }
+        }
+        if (!$payable && (int) $row['credited'] === 1) {
+            // The invoice is paid and its records could not be written yet: the next check writes them.
+            return $this->viewFromStored($row, $invoice ?: null);
         }
         if (!$payable) {
             $row = $this->refreshThenClose($row, $invoice ?: null, $mode);
@@ -1500,6 +1567,7 @@ JS;
                 return $this->notReadyView($row, 'not_ready_chain');
             }
         } elseif ($this->shouldCall($row, $mode, $now)) {
+            $flags['checked_at'] = $this->now();
             try {
                 $address = (string) $row['address'];
                 $hist = $this->apiFor((string) $row['network'])->historyAll([$address])[$address] ?? null;
@@ -1526,6 +1594,30 @@ JS;
         }
 
         return $this->evaluateAndSettle($row, $invoice, $flags);
+    }
+
+    /**
+     * A finished row waits for its payment again: its payments are judged again, and recorded again. The state comes
+     * last, so that a stop in between is made good by the next check.
+     */
+    private function reopen(array $row): array
+    {
+        $store = $this->store();
+        foreach ($store->listOutputs((int) $row['id']) as $o) {
+            if ((int) $o['counted'] !== 1 && (int) $o['noted'] !== 0) {
+                $store->updateOutput((int) $o['id'], ['noted' => 0]);
+            }
+        }
+        $store->updateInvoiceRow((int) $row['id'], [
+            // Without a baseline and a price the address was never shown: it is read first, as for a new row. (An earlier
+            // version could show an address without a baseline.)
+            'state' => $row['issued_at'] === null && $row['quote_at'] === null ? 'new' : 'open',
+            'outcome' => null,
+            'watch_until' => null,
+            'next_check_at' => 0,
+        ]);
+
+        return $store->findInvoiceRowById((int) $row['id']) ?? $row;
     }
 
     private function noteTemporary(array $row, Payment_Adapter_Bitcoinsv_TemporaryError $e): array
@@ -1603,7 +1695,9 @@ JS;
     }
 
     /**
-     * Writes presence flags and returns the txids that need a lookup.
+     * Writes presence flags and returns the txids that need a lookup. The record of a payment that is gone, or back,
+     * is written before its flag. When it cannot be written this check of the invoice ends there, with nothing
+     * decided, and the next one does it again.
      *
      * @return list<string>
      */
@@ -1612,12 +1706,11 @@ JS;
         $store = $this->store();
         $now = $this->now();
         $cand = $this->candidates($row, $hist);
+        $this->found[(int) $row['id']] = $cand;
         $known = array_flip(self::decodeList($row['nomatch_txids'] ?? null));
         $changed = [];
 
         $complete = (bool) ($hist['complete'] ?? true);
-        $returned = false;
-        $anyGone = false;
         foreach ($store->listOutputs((int) $row['id']) as $o) {
             $txid = (string) $o['txid'];
             $known[$txid] = true;
@@ -1625,15 +1718,17 @@ JS;
             if ($present === 1) {
                 $fields = ['present' => 1, 'last_seen_at' => $now, 'missing_since' => null];
                 if ((int) $o['present'] === 0) {
-                    // The payment is on the chain again: its confirmations are counted again too.
+                    // The payment is on the chain again: its confirmations are counted again too, and a payment
+                    // that did not pay the invoice is recorded again.
                     $fields['conf6_at'] = null;
-                    $returned = true;
-                    $this->strayReturned($row, $o);
+                    $fields['noted'] = 0;
+                } elseif ((int) $o['noted'] === 2 && in_array((string) $row['state'], ['new', 'open', 'expired'], true)) {
+                    // Stored by an earlier version that was still running: this check judges it.
+                    $fields['noted'] = 0;
                 }
                 $store->updateOutput((int) $o['id'], $fields);
             } elseif (!$complete) {
                 // An answer that cannot see the mempool never marks a payment as gone.
-                $anyGone = $anyGone || (int) $o['present'] === 0;
                 continue;
             } elseif ($o['missing_since'] === null) {
                 // One answer without the payment is not enough to drop it.
@@ -1642,26 +1737,30 @@ JS;
                 // 6 confirmations were reached: the watch of this payment is over.
                 continue;
             } elseif ((int) $o['present'] === 1 && $now - (int) $o['missing_since'] >= self::MISSING_AFTER) {
-                if ((string) $row['state'] !== 'paid' && (int) $row['credited'] !== 1) {
+                if (!$this->settledByGateway($row)) {
                     // A payment that did not settle an invoice stops counting.
-                    $store->updateOutput((int) $o['id'], ['present' => 0]);
-                    $anyGone = true;
                     $this->outputDropped($row, $o);
+                    $store->updateOutput((int) $o['id'], ['present' => 0]);
                     continue;
                 }
                 // The provider that answered no longer lists a payment that settled an invoice. The providers are
                 // asked for the transaction itself before it counts as gone.
                 $onChain = $this->transactionOnChain($row, $txid, isset($hist['source']) ? (string) $hist['source'] : null);
                 if ($onChain === true) {
-                    $store->updateOutput((int) $o['id'], ['missing_since' => $now]);
+                    $store->updateOutput((int) $o['id'], ['missing_since' => null]);
+                    if ((int) $o['counted'] === 1 || (int) $o['noted'] !== 0) {
+                        // Its money is recorded already: only the end of its watch still waits for confirmations.
+                        $this->found[(int) $row['id']][$txid] = $o['height'] === null ? null : (int) $o['height'];
+                    }
                 } elseif ($onChain === false) {
+                    if ((int) $o['counted'] === 1) {
+                        $this->outputGone($row, $txid);
+                    } else {
+                        // Money that came in next to the payment of the invoice leaves the invoice as it is.
+                        $this->outputDropped($row, $o);
+                    }
                     $store->updateOutput((int) $o['id'], ['present' => 0]);
-                    $anyGone = true;
-                    $this->outputGone($row, $txid);
                 }
-            }
-            if ($present === 0 && (int) $o['present'] === 0) {
-                $anyGone = true;
             }
             if ($present === 1) {
                 $stored = $o['height'] === null ? null : (int) $o['height'];
@@ -1671,7 +1770,9 @@ JS;
             }
         }
 
-        if ($returned && !$anyGone && !empty($row['invalid_at'])) {
+        if (!empty($row['invalid_txid']) && array_key_exists((string) $row['invalid_txid'], $cand)
+            && array_filter($store->listOutputs((int) $row['id']), static fn (array $o): bool => (int) $o['counted'] === 1 && (int) $o['present'] !== 1) === []) {
+            // Every payment that paid the invoice is on the chain again.
             $this->clearInvalid($row);
         }
 
@@ -1707,104 +1808,31 @@ JS;
         }
     }
 
-    /**
-     * A recorded output is no longer on the chain. A payment that was already credited is flagged invalid
-     * for the merchant. Rows that are not paid yet only stop counting the output.
-     */
+    /** The gateway added the payment of this row to the client's balance and pays, or paid, the invoice with it. */
+    private function settledByGateway(array $row): bool
+    {
+        return (string) $row['state'] === 'paid' || (int) $row['credited'] === 1;
+    }
+
+    /** A payment that paid an invoice is no longer on the chain. It is flagged invalid for the merchant. */
     private function outputGone(array $row, string $txid): void
     {
-        if ((string) $row['state'] !== 'paid' && (int) $row['credited'] !== 1) {
+        $store = $this->store();
+        $row = $store->findInvoiceRowById((int) $row['id']) ?? $row;
+        if (!empty($row['invalid_at']) && (string) $row['invalid_txid'] === $txid) {
+            // Another output of the same transaction was already reported.
             return;
         }
-        if ($this->strayWaitingDropped($row, $txid)) {
-            return;
-        }
-        try {
-            $store = $this->store();
-            $current = $store->findInvoiceRowById((int) $row['id']) ?? $row;
-            if (!empty($current['invalid_at']) && (string) $current['invalid_txid'] === $txid) {
-                // Another output of the same transaction was already reported.
-                return;
-            }
-            $store->updateInvoiceRow((int) $row['id'], ['invalid_at' => $this->now(), 'invalid_txid' => $txid]);
-            $row = $store->findInvoiceRowById((int) $row['id']) ?? $row;
-            $message = self::invalidMessage($txid);
+        if ((string) ($row['invalid_txid'] ?? '') !== $txid) {
             $this->log('error', 'Bitcoin SV (BSV) payment for invoice #%s is invalid: transaction %s is no longer on the chain.', (string) $row['invoice_id'], $txid);
-            $this->addTransactionNote($row, $message);
-            $this->addInvoiceNote($row, $message);
-            $this->writeInvalidRow($row, $txid);
-        } catch (\Throwable $e) {
-            $this->log('warning', 'Could not record the invalid BSV payment: %s', $e->getMessage());
+            // The id is written first: a check that stops before the end is then undone when the payment comes back.
+            $store->updateInvoiceRow((int) $row['id'], ['invalid_txid' => $txid]);
         }
-    }
-
-    /**
-     * Money that came in after the invoice was paid and was not credited yet: its transaction becomes Error with the
-     * amount 0 and the invoice gets a note. The invoice stays paid.
-     */
-    private function strayWaitingDropped(array $row, string $txid): bool
-    {
-        $found = false;
-        foreach ($this->store()->listOutputs((int) $row['id']) as $o) {
-            if ((string) $o['txid'] !== $txid) {
-                continue;
-            }
-            $tx = $this->findTransaction($txid . ':' . $o['vout']);
-            if ($tx === null || (string) $tx->status !== 'received' || (int) $tx->id === (int) ($row['fb_transaction_id'] ?? 0)) {
-                return false;
-            }
-            $found = true;
-        }
-        if (!$found) {
-            return false;
-        }
-        try {
-            $sats = 0;
-            foreach ($this->store()->listOutputs((int) $row['id']) as $o) {
-                if ((string) $o['txid'] === $txid) {
-                    $tx = $this->findTransaction($txid . ':' . $o['vout']);
-                    $tx->status = 'error';
-                    $tx->txn_status = 'dropped';
-                    $tx->error = 'Bitcoin SV (BSV) transaction ' . $txid . ' was reverted or dropped.';
-                    $tx->amount = '0.00';
-                    $tx->updated_at = date('Y-m-d H:i:s');
-                    $this->di['db']->store($tx);
-                    $sats += (int) $o['sats'];
-                }
-            }
-            $this->addInvoiceNote($row, sprintf(
-                'Bitcoin SV (BSV) transaction reverted or dropped: %s BSV to %s (tx %s).',
-                self::bsv($sats),
-                (string) $row['address'],
-                $txid
-            ));
-        } catch (\Throwable $e) {
-            $this->log('warning', 'Could not record the dropped BSV payment: %s', $e->getMessage());
-        }
-
-        return true;
-    }
-
-    /**
-     * Money after the invoice was paid that was dropped is on the chain again: its transaction goes back to Received,
-     * and it is credited once it has its confirmations.
-     */
-    private function strayReturned(array $row, array $o): void
-    {
-        try {
-            $tx = $this->findTransaction($o['txid'] . ':' . $o['vout']);
-            if ($tx === null || (string) $tx->status !== 'error' || (string) ($tx->txn_status ?? '') !== 'dropped'
-                || (int) $tx->id === (int) ($row['fb_transaction_id'] ?? 0)) {
-                return;
-            }
-            $tx->status = 'received';
-            $tx->txn_status = 'seen';
-            $tx->error = null;
-            $tx->updated_at = date('Y-m-d H:i:s');
-            $this->di['db']->store($tx);
-        } catch (\Throwable $e) {
-            $this->log('warning', 'Could not update the BSV payment record: %s', $e->getMessage());
-        }
+        $message = self::invalidMessage($txid);
+        $this->addTransactionNote($row, $message);
+        $this->addInvoiceNoteOnce($row, $message);
+        $this->writeInvalidRow($row, $txid);
+        $store->updateInvoiceRow((int) $row['id'], ['invalid_at' => $this->now()]);
     }
 
     /** The reference of the separate Error transaction that stands for an invalid payment. */
@@ -1831,7 +1859,8 @@ JS;
             'txn_id' => $ref,
             'source' => 'bsv-gateway',
             'skip_validation' => true,
-            'get' => ['gateway_id' => $gateway, 'invoice_id' => $invoiceId, 'bsv_output' => $ref],
+            // FOSSBilling gives back an earlier transaction when it is sent the same data again: each one has a number of its own.
+            'get' => ['gateway_id' => $gateway, 'invoice_id' => $invoiceId, 'bsv_output' => $ref, 'bsv_id' => bin2hex(random_bytes(8))],
             'note' => $note,
         ]);
         $tx = $this->di['db']->getExistingModelById('Transaction', $id);
@@ -1844,13 +1873,15 @@ JS;
     private function writeInvalidRow(array $row, string $txid): void
     {
         $ref = self::invalidRef($txid);
-        if ($this->findTransaction($ref) !== null) {
+        $tx = $this->findTransaction($ref);
+        if ($tx !== null && (string) $tx->status !== 'received') {
             return;
         }
         $invoice = $this->di['db']->load('Invoice', (int) $row['invoice_id']);
         $number = $invoice ? $this->invoiceNumber($invoice) : (string) $row['invoice_id'];
         $text = 'Money that paid invoice #' . $number . ' left the chain (Bitcoin SV (BSV) transaction ' . $txid . '). Do not deliver until it is back on the chain.';
-        $tx = $this->newTransaction($row, $ref, $text);
+        // One that is still "received" was made by a check that stopped before the end.
+        $tx ??= $this->newTransaction($row, $ref, $text);
         $tx->currency = (string) ($row['quote_currency'] ?? '');
         $tx->txn_status = 'invalid';
         $tx->status = 'error';
@@ -1861,28 +1892,36 @@ JS;
     }
 
     /**
-     * The transaction is back after it was flagged. The flag goes away and the invoice stays as it is.
+     * Every payment of the invoice is back after one or more were flagged: the row keeps the id of the last one, and
+     * each of them has a transaction of its own. The flag goes away last, and the invoice stays as it is.
      */
     private function clearInvalid(array $row): void
     {
-        try {
-            $txid = (string) ($row['invalid_txid'] ?? '');
-            $this->store()->updateInvoiceRow((int) $row['id'], ['invalid_at' => null, 'invalid_txid' => null]);
-            $this->log('info', 'Bitcoin SV (BSV) payment for invoice #%s is on the chain again (transaction %s). The invalid flag is cleared.', (string) $row['invoice_id'], $txid);
-            $this->addTransactionNote($row, 'Payment valid again: transaction ' . $txid . ' is back on the chain.', self::invalidMessage($txid));
-            $this->addInvoiceNote($row, 'Payment valid again: transaction ' . $txid . ' is back on the chain.');
+        $last = (string) ($row['invalid_txid'] ?? '');
+        $counted = array_filter($this->store()->listOutputs((int) $row['id']), static fn (array $o): bool => (int) $o['counted'] === 1);
+        foreach (array_unique([...array_map('strval', array_column($counted, 'txid')), $last]) as $txid) {
             $error = $this->findTransaction(self::invalidRef($txid));
+            if ($error === null && $txid !== $last) {
+                continue;
+            }
+            $this->addTransactionNote($row, self::validAgainMessage($txid), self::invalidMessage($txid));
+            $this->addInvoiceNoteOnce($row, self::validAgainMessage($txid));
             if ($error !== null) {
                 $this->di['db']->trash($error);
             }
-        } catch (\Throwable $e) {
-            $this->log('warning', 'Could not clear the invalid BSV payment flag: %s', $e->getMessage());
+            $this->log('info', 'Bitcoin SV (BSV) payment for invoice #%s is on the chain again (transaction %s). The invalid flag is cleared.', (string) $row['invoice_id'], $txid);
         }
+        $this->store()->updateInvoiceRow((int) $row['id'], ['invalid_at' => null, 'invalid_txid' => null]);
     }
 
     private static function invalidMessage(string $txid): string
     {
         return 'Payment invalid: transaction ' . $txid . ' is no longer on the chain. Do not deliver until it is back on the chain.';
+    }
+
+    private static function validAgainMessage(string $txid): string
+    {
+        return 'Payment valid again: transaction ' . $txid . ' is back on the chain.';
     }
 
     private static function paidOverMessage(int $sats, float $fiat, string $currency): string
@@ -1891,26 +1930,85 @@ JS;
     }
 
     /**
-     * A payment that was seen and then dropped out of the answers of the data services while the invoice is unpaid:
-     * its transaction becomes Error, the invoice gets a note, and the payment page shows a line about it.
+     * A payment that was seen, and did not pay the invoice, dropped out of the answers of the data services: its
+     * transaction becomes Error with the amount 0 and the invoice gets a note. The payment page of an unpaid invoice
+     * shows a line about it. A transaction that is Processed is not changed.
      */
     private function outputDropped(array $row, array $o): void
     {
-        try {
-            $store = $this->store();
-            $store->updateInvoiceRow((int) $row['id'], ['dropped_at' => $this->now()]);
-            $row = $store->findInvoiceRowById((int) $row['id']) ?? $row;
-            $txid = (string) $o['txid'];
-            $this->ensureRecordRow($row, $this->plainEv($row, [$o]), 'error', 'Bitcoin SV (BSV) transaction ' . $txid . ' was reverted or dropped.', 'dropped', null, 0.0);
-            $this->addInvoiceNote($row, sprintf(
-                'Bitcoin SV (BSV) transaction reverted or dropped: %s BSV to %s (tx %s). Invoice remains unpaid.',
-                self::bsv((int) $o['sats']),
-                (string) $row['address'],
-                $txid
-            ));
-        } catch (\Throwable $e) {
-            $this->log('warning', 'Could not record the dropped BSV payment: %s', $e->getMessage());
+        $store = $this->store();
+        $txid = (string) $o['txid'];
+        $ref = $txid . ':' . $o['vout'];
+        $text = 'Bitcoin SV (BSV) transaction ' . $txid . ' was reverted or dropped.';
+        $invoice = $this->di['db']->load('Invoice', (int) $row['invoice_id']);
+        if ((int) $o['noted'] !== 0) {
+            // Its transaction changes now. When the payment comes back it is recorded again.
+            $store->updateOutput((int) $o['id'], ['noted' => 0]);
         }
+        $own = $this->findTransaction($ref);
+        $main = $row['fb_transaction_id'] === null ? null : $this->di['db']->load('Transaction', (int) $row['fb_transaction_id']);
+        if ($own !== null && ($main === null || (int) $own->id !== (int) $main->id)) {
+            if ((string) $own->status !== 'processed') {
+                $own->status = 'error';
+                $own->txn_status = 'dropped';
+                $own->error = $text;
+                $own->amount = '0.00';
+                $own->updated_at = date('Y-m-d H:i:s');
+                $this->di['db']->store($own);
+            } else {
+                // It can be in the client's balance already: that is for the merchant to take back.
+                $this->log('error', 'Bitcoin SV (BSV) payment for invoice #%s is invalid: transaction %s is no longer on the chain.', (string) $row['invoice_id'], $txid);
+            }
+            $named = $main !== null && str_contains((string) ($main->note ?? ''), $ref);
+        } else {
+            $named = true;
+        }
+        if ($named && !$this->settledByGateway($row)) {
+            $rest = $this->recordedTogether($row, $o);
+            // PHP stopped while the invoice was closed: the transaction is still the one of this payment, and the
+            // others get their own.
+            $unfinished = (string) $row['state'] === 'review' && empty($row['outcome']) && $main !== null && (string) $main->txn_id === $ref;
+            if ($rest === [] || $unfinished) {
+                $this->ensureRecordRow($row, $this->plainEv($row, [$o]), 'error', $text, 'dropped', null, 0.0);
+            } elseif ((string) $row['state'] === 'review' && !empty($row['outcome'])) {
+                $kind = (string) $row['outcome'];
+                $left = $this->plainEv($row, $rest);
+                $minAccept = $invoice ? $this->evaluateRow($row, $invoice)['eval']['min_accept'] : null;
+                if ($kind === 'late' && (int) $left['eval']['received_sats'] < (int) ($minAccept ?? $row['quote_sats'])) {
+                    // What is left does not reach the amount any more. When the payment comes back, it is judged again.
+                    $kind = 'short';
+                    $store->updateInvoiceRow((int) $row['id'], ['outcome' => $kind]);
+                }
+                $this->recordUnsettled($row, $left, $kind);
+            }
+            // The transaction of an open row is written again by the evaluation that follows.
+        }
+        $this->addInvoiceNoteOnce($row, sprintf(
+            'Bitcoin SV (BSV) transaction reverted or dropped: %s BSV to %s (tx %s).%s',
+            self::bsv((int) $o['sats']),
+            (string) $row['address'],
+            $txid,
+            $invoice && (string) $invoice->status === 'unpaid' ? ' Invoice remains unpaid.' : ''
+        ));
+        $store->updateInvoiceRow((int) $row['id'], ['dropped_at' => $this->now()]);
+    }
+
+    /**
+     * The other payments of the row that are on the chain and share its first transaction, as they have none of
+     * their own.
+     *
+     * @return list<array>
+     */
+    private function recordedTogether(array $row, array $except): array
+    {
+        return array_values(array_filter($this->presentOutputs((int) $row['id']), function (array $o) use ($row, $except): bool {
+            if ((int) $o['id'] === (int) $except['id'] || (int) $o['counted'] === 1) {
+                return false;
+            }
+            $own = $this->findTransaction($o['txid'] . ':' . $o['vout']);
+
+            return $own === null || (int) $own->id === (int) ($row['fb_transaction_id'] ?? 0);
+        }));
     }
 
     /**
@@ -1977,17 +2075,43 @@ JS;
         $db->store($tx);
     }
 
-    /** FOSSBilling's own invoice note (Invoice service addNote), shown to staff on the invoice. */
-    private function addInvoiceNote(array $row, string $text): void
+    /**
+     * FOSSBilling's own invoice note (Invoice service addNote), shown to staff on the invoice. A check that stopped
+     * before its end runs again and finds the note there. It is written again only when a payment dropped after it,
+     * or when a later note says something else about the same payment.
+     */
+    private function addInvoiceNoteOnce(array $row, string $text): void
     {
         $invoice = $this->di['db']->load('Invoice', (int) $row['invoice_id']);
-        if ($invoice) {
+        if (!$invoice) {
+            return;
+        }
+        $notes = (string) ($invoice->notes ?? '');
+        $at = strrpos($notes, $text);
+        $later = $at === false ? '' : substr($notes, $at + strlen($text));
+        preg_match_all('/[0-9a-f]{64}/', $text, $named);
+        $outdated = str_contains($later, 'reverted or dropped')
+            || array_filter($named[0], static fn (string $txid): bool => str_contains($later, $txid)) !== [];
+        if ($at === false || $outdated) {
             $this->di['mod_service']('Invoice')->addNote($invoice, $text);
         }
     }
 
+    /** An invoice note says that the payment was dropped, and it is on the chain again: a note says that too. */
+    private function noteBackOnChain(array $row, string $txid): void
+    {
+        $invoice = $this->di['db']->load('Invoice', (int) $row['invoice_id']);
+        $notes = $invoice ? (string) ($invoice->notes ?? '') : '';
+        if (preg_match_all('/reverted or dropped: [^\n]*\(tx ' . preg_quote($txid, '/') . '\)/', $notes, $found, PREG_OFFSET_CAPTURE) < 1) {
+            return;
+        }
+        if (!str_contains(substr($notes, end($found[0])[1]), self::validAgainMessage($txid))) {
+            $this->di['mod_service']('Invoice')->addNote($invoice, self::validAgainMessage($txid));
+        }
+    }
+
     /**
-     * Records new outputs. Returns true when every candidate txid is known.
+     * Records new outputs. Returns true when every candidate txid is known, with its block when it has one.
      */
     private function applyChainData(array $row, array $hist, array $txs): bool
     {
@@ -2036,6 +2160,7 @@ JS;
             }
 
             $matched = false;
+            $new = [];
             foreach ((array) ($tx['vout'] ?? []) as $idx => $out) {
                 $hex = strtolower((string) ($out['scriptPubKey']['hex'] ?? ''));
                 $value = $out['value'] ?? 0;
@@ -2051,7 +2176,7 @@ JS;
                     continue;
                 }
                 $stamp = date('Y-m-d H:i:s');
-                $inserted = $store->insertOutput([
+                $new[$key] = [
                     'bsv_invoice_id' => (int) $row['id'],
                     'txid' => $txid,
                     'vout' => $vout,
@@ -2062,13 +2187,18 @@ JS;
                     'present' => 1,
                     'height' => $height,
                     'block_time' => $blockTime,
+                    'counted' => 0,
+                    'noted' => 0,
                     'created_at' => $stamp,
                     'updated_at' => $stamp,
-                ]);
-                if ($inserted) {
-                    $byKey[$key] = ['txid' => $txid, 'vout' => $vout];
-                } else {
+                ];
+            }
+            $others = $store->insertOutputs(array_values($new));
+            foreach ($new as $key => $o) {
+                if (in_array($key, $others, true)) {
                     $this->log('warning', 'Bitcoin SV (BSV) output %s was already recorded for another invoice and is not counted again.', $key);
+                } else {
+                    $byKey[$key] = ['txid' => $txid, 'vout' => $o['vout']];
                 }
             }
             $knownTx[$txid] = true;
@@ -2087,6 +2217,12 @@ JS;
         }
         foreach (array_keys($cand) as $txid) {
             if (!isset($knownTx[(string) $txid]) && !isset($nomatchSet[(string) $txid])) {
+                return false;
+            }
+        }
+        foreach ($store->listOutputs((int) $row['id']) as $o) {
+            if ($o['height'] === null && isset($cand[(string) $o['txid']])) {
+                // The history names a block, but the transaction itself could not be read yet.
                 return false;
             }
         }
@@ -2138,7 +2274,8 @@ JS;
                 'sats' => (int) $o['sats'],
                 'first_seen_at' => (int) $o['first_seen_at'],
                 'prev_check_at' => $o['prev_check_at'] === null ? null : (int) $o['prev_check_at'],
-                'height' => $o['height'] === null ? null : (int) $o['height'],
+                // A payment that the last answer did not list has no confirmations until it is listed again.
+                'height' => $o['height'] === null || $o['missing_since'] !== null ? null : (int) $o['height'],
             ], $outputs),
             $this->minConfirmations,
             $this->tolerancePct,
@@ -2162,7 +2299,8 @@ JS;
         if ($row['quote_sats'] === null && $mode !== 'batch') {
             $row = $this->ensureQuote($row, $invoice, false);
         }
-        $checkOkAt = !empty($flags['checked']) && $flags['resolved'] ? $now : null;
+        // The time the chain was asked, not the time of now: settling another invoice of the same cron run takes a while.
+        $checkOkAt = !empty($flags['checked']) && $flags['resolved'] ? (int) $flags['checked_at'] : null;
         $ev = $this->evaluateRow($row, $invoice, $checkOkAt);
         $eval = $ev['eval'];
 
@@ -2172,7 +2310,7 @@ JS;
         ];
         if (!empty($flags['checked'])) {
             if ($flags['resolved']) {
-                $fields['last_check_ok_at'] = $now;
+                $fields['last_check_ok_at'] = $checkOkAt;
                 $fields['check_errors'] = 0;
                 $fields['last_error'] = null;
                 $fields['next_check_at'] = $now + ($eval['state'] === 'seen' ? self::RECHECK_SEEN : self::RECHECK_ACTIVE);
@@ -2183,19 +2321,26 @@ JS;
         $store->updateInvoiceRow((int) $row['id'], $fields);
         $row = $store->findInvoiceRowById((int) $row['id']);
 
+        if ((int) $row['credited'] === 1) {
+            // The payment is in the client's balance already, and the next check pays the invoice from it.
+            return $this->buildView($row, $ev, ['delayed' => true, '_history_ok' => !empty($flags['history_ok'])]);
+        }
         if (in_array($eval['state'], ['short', 'late'], true) && $row['state'] === 'open') {
-            $row = $this->finishUnsettled($row, $ev, $invoice, (string) $eval['state']);
+            $row = $this->finishUnsettled($row, $ev, (string) $eval['state']);
 
             return $this->viewFromStored($row, $invoice, ['_history_ok' => false]);
         }
         if ($eval['state'] === 'seen' && $row['state'] === 'open' && $row['quote_at'] !== null
-            && $now > (int) $row['quote_at'] + self::QUOTE_TTL + self::MONITOR) {
-            // A full payment in time that did not get its confirmations within the monitoring period.
-            $row = $this->finishUnsettled($row, $ev, $invoice, 'unconfirmed');
+            && (int) ($row['last_check_ok_at'] ?? 0) > (int) $row['quote_at'] + self::QUOTE_TTL + self::MONITOR
+            && ($this->minConfirmations < 2 || $ev['tip'] !== null)
+            && array_filter($ev['outputs'], static fn (array $o): bool => $o['missing_since'] !== null) === []) {
+            // A full payment in time that did not get its confirmations within the monitoring period, as a check that
+            // was made after it shows. Without the chain height, or while a payment is not listed, that is not known.
+            $row = $this->finishUnsettled($row, $ev, 'unconfirmed');
 
             return $this->viewFromStored($row, $invoice, ['_history_ok' => false]);
         }
-        if (!empty($eval['paid']) && $row['state'] === 'open') {
+        if (!empty($eval['paid']) && $row['state'] === 'open' && $this->foundNow($ev)) {
             $row = $this->settle($row, $ev, $invoice);
             if (in_array($row['state'], ['paid', 'review', 'closed'], true)) {
                 return $this->viewFromStored($row, $invoice, ['_history_ok' => !empty($flags['history_ok'])]);
@@ -2224,7 +2369,8 @@ JS;
             $invoice = $this->di['db']->load('Invoice', (int) $row['invoice_id']) ?: null;
         }
         $state = (string) $row['state'];
-        if (in_array($state, ['paid', 'closed', 'review'], true) || $invoice === null || (string) $invoice->status !== 'unpaid') {
+        $finished = in_array($state, ['paid', 'closed', 'review'], true) && !$this->spent($row);
+        if ($finished || $invoice === null || (string) $invoice->status !== 'unpaid') {
             $paid = $state === 'paid' || ($invoice !== null && (string) $invoice->status === 'paid');
             $view = $this->plainView('closed', $paid ? 'closed_paid' : 'closed_other');
             if ($state === 'paid') {
@@ -2235,10 +2381,8 @@ JS;
             // arrived, part of it after the price ran out) or "unconfirmed" (a full payment in time that did not get
             // its confirmations within the monitoring period). The invoice stays unpaid in all three.
             $view['outcome'] = $row['outcome'] ?? null;
-            if (!$paid && in_array($view['outcome'], ['short', 'late'], true)) {
+            if (!$paid && in_array($view['outcome'], ['short', 'late', 'unconfirmed'], true)) {
                 $view['msg'] = 'closed_' . $view['outcome'];
-            } elseif (!$paid && $view['outcome'] === 'unconfirmed') {
-                $view['msg'] = 'invoice_expired';
             }
             $view['txid'] = $this->firstTxid($row);
 
@@ -2249,6 +2393,21 @@ JS;
         }
 
         return $this->buildView($row, $this->evaluateRow($row, $invoice), $flags + ['delayed' => (int) $row['check_errors'] > 0]);
+    }
+
+    /** The last payment left the chain: on this address, or on the one that this address replaced. */
+    private function lastPaymentDropped(array $row): bool
+    {
+        if (!empty($row['dropped_at']) || (int) $row['attempt'] < 2) {
+            return !empty($row['dropped_at']);
+        }
+        foreach ($this->store()->listInvoiceRows((int) $row['gateway_id'], (int) $row['invoice_id'], (string) $row['network']) as $earlier) {
+            if ((int) $earlier['attempt'] === (int) $row['attempt'] - 1) {
+                return $this->presentOutputs((int) $earlier['id']) === [];
+            }
+        }
+
+        return false;
     }
 
     /** The transaction id of the first payment recorded for the row, or null. */
@@ -2364,7 +2523,7 @@ JS;
             'can_requote' => $canRequote,
             // The price of a waiting row with no output ever recorded is set again when its countdown ends.
             'refreshes' => $state === 'waiting' && empty($ev['any_outputs']),
-            'dropped' => !empty($row['dropped_at']) && !$hasOutputs,
+            'dropped' => !$hasOutputs && $this->lastPaymentDropped($row),
             'txid' => $this->firstTxid($row),
             '_history_ok' => !empty($flags['_history_ok']),
         ];
@@ -2412,11 +2571,12 @@ JS;
 
     /**
      * Creates or updates the single FOSSBilling transaction of this invoice row. A transaction that is
-     * Processed is never changed again. Only a Processed one carries the invoice total as its amount, and an Error
-     * one the value that came in ($amount).
+     * Processed is never changed again. Only a Processed one carries the invoice total as its amount, or the amount
+     * that was credited ($amount), and an Error one the value that came in ($amount).
      */
     private function ensureRecordRow(array $row, array $ev, string $status, ?string $error, ?string $txnStatus = null, ?string $note = null, ?float $amount = null): int
     {
+        $row = $this->unfinishedRecord($row, $ev);
         $store = $this->store();
         $db = $this->di['db'];
         $recordId = $row['fb_transaction_id'] === null ? 0 : (int) $row['fb_transaction_id'];
@@ -2431,7 +2591,7 @@ JS;
                 throw new Payment_Exception('No payment output is recorded for this invoice.', null, self::CODE_CONFIG);
             }
             $ref = $first['txid'] . ':' . $first['vout'];
-            $recordId = (int) $this->newTransaction($row, $ref, $this->recordNote($row, $ev))->id;
+            $recordId = (int) ($this->findTransaction($ref) ?? $this->newTransaction($row, $ref, $this->recordNote($row, $ev)))->id;
             $store->updateInvoiceRow((int) $row['id'], ['fb_transaction_id' => $recordId]);
         }
 
@@ -2439,6 +2599,7 @@ JS;
         if ((string) $tx->status === 'processed') {
             return $recordId;
         }
+        $this->nameRecord($tx, $ev['outputs']);
         if ($txnStatus === null) {
             $txnStatus = match ($ev['eval']['state']) {
                 'paid' => 'confirmed',
@@ -2453,9 +2614,10 @@ JS;
         $tx->status = $status;
         $tx->error = $error;
         if ($status === 'processed') {
-            $tx->amount = number_format($ev['total'], 2, '.', '');
-        } elseif ($amount !== null) {
-            $tx->amount = number_format($amount, 2, '.', '');
+            $tx->amount = number_format($amount ?? $ev['total'], 2, '.', '');
+        } else {
+            // A payment that dropped and is back is Received again: the amount 0 goes away.
+            $tx->amount = $amount === null ? null : number_format($amount, 2, '.', '');
         }
         $tx->updated_at = date('Y-m-d H:i:s');
         $db->store($tx);
@@ -2464,37 +2626,121 @@ JS;
     }
 
     /**
-     * The price ran out and the invoice is still unpaid: the payments are short ("short"), the full amount arrived
-     * with part of it after the price ran out ("late"), or a full payment in time did not get its confirmations
-     * within the monitoring period ("unconfirmed"). The transaction becomes Error, the invoice gets a note, and the
-     * row stops asking the customer to pay.
+     * The transaction of a row carries the id of one of its payments. When that payment dropped it takes the id of
+     * another one, so that the dropped payment can have a transaction of its own when it comes back.
+     *
+     * @param list<array> $outputs the payments the transaction stands for
      */
-    private function finishUnsettled(array $row, array $ev, object $invoice, string $kind): array
+    private function nameRecord(object $tx, array $outputs): void
     {
-        $store = $this->store();
-        $received = (int) $ev['eval']['received_sats'];
-        $quoted = (int) $ev['quote']['sats'];
-        $txid = (string) ($ev['outputs'][0]['txid'] ?? '');
-        if ($kind === 'unconfirmed') {
-            $text = self::INVALID_TEXT;
-            $invoiceNote = $text;
-            $this->log('warning', 'Bitcoin SV (BSV) invoice #%s has payments that failed to confirm on time.', (string) $row['invoice_id']);
-        } elseif ($kind === 'late') {
-            $text = self::LATE_TEXT;
-            $invoiceNote = $text;
-        } else {
-            $text = sprintf(
+        $refs = array_map(static fn (array $o): string => $o['txid'] . ':' . $o['vout'], $outputs);
+        if ($refs === [] || in_array((string) $tx->txn_id, $refs, true)) {
+            return;
+        }
+        foreach ($refs as $ref) {
+            if ($this->findTransaction($ref) === null) {
+                $tx->txn_id = $ref;
+
+                return;
+            }
+        }
+    }
+
+    /**
+     * The transaction ids of these payments, for an invoice note. A very long list ends with how many more there are.
+     *
+     * @param list<array> $outputs
+     */
+    private static function txidList(array $outputs): string
+    {
+        $txids = array_values(array_unique(array_map('strval', array_column($outputs, 'txid'))));
+        $more = count($txids) - self::NOTE_TXIDS;
+
+        return implode(', ', array_slice($txids, 0, self::NOTE_TXIDS)) . ($more > 0 ? ' and ' . $more . ' more' : '');
+    }
+
+    /** What the transaction of an invoice that stays unpaid says. */
+    private static function unsettledText(string $kind, int $received, int $quoted): string
+    {
+        return match ($kind) {
+            'unconfirmed' => self::INVALID_TEXT,
+            'late' => self::LATE_TEXT,
+            default => sprintf(
                 'The payment page closed partly paid (%s BSV of %s BSV arrived in your wallet). Settle it with the client.',
                 self::bsv($received),
                 self::bsv($quoted)
-            );
+            ),
+        };
+    }
+
+    /**
+     * Writes the Error transaction of an invoice that stays unpaid, with the value that came in, and marks the
+     * payments it names. A long note does not name every payment: the next check gives the others their own.
+     */
+    private function recordUnsettled(array $row, array $ev, string $kind): void
+    {
+        $received = (int) $ev['eval']['received_sats'];
+        $amount = min($this->fiatValue($row, $received), (float) $ev['total']);
+        $txnStatus = ['late' => 'late', 'unconfirmed' => 'invalid'][$kind] ?? 'partial';
+        $id = $this->ensureRecordRow($row, $ev, 'error', self::unsettledText($kind, $received, (int) $ev['quote']['sats']), $txnStatus, null, $amount);
+        $note = (string) ($this->di['db']->getExistingModelById('Transaction', $id)->note ?? '');
+        $named = array_filter($ev['outputs'], static fn (array $o): bool => str_contains($note, $o['txid'] . ':' . $o['vout']));
+        $this->store()->markNoted(array_column($named, 'id'));
+    }
+
+    /**
+     * PHP stopped while a payment got its own transaction, and the transaction of the invoice is about a payment that
+     * dropped: the unfinished one is now the transaction of the invoice.
+     */
+    private function unfinishedRecord(array $row, array $ev): array
+    {
+        $store = $this->store();
+        $main = $row['fb_transaction_id'] === null ? null : $this->di['db']->load('Transaction', (int) $row['fb_transaction_id']);
+        if ($main === null || (string) ($main->txn_status ?? '') !== 'dropped' || $store->transactionCredit((int) $main->id) !== null
+            || in_array((string) $main->txn_id, (array) ($ev['eval']['counted'] ?? []), true)) {
+            return $row;
+        }
+        foreach ($ev['outputs'] as $o) {
+            $own = $this->findTransaction($o['txid'] . ':' . $o['vout']);
+            if ($own !== null && (int) $own->id !== (int) $main->id && (string) $own->status === 'received' && $store->transactionCredit((int) $own->id) === null) {
+                $store->updateInvoiceRow((int) $row['id'], ['fb_transaction_id' => (int) $own->id]);
+
+                return $store->findInvoiceRowById((int) $row['id']) ?? $row;
+            }
+        }
+
+        return $row;
+    }
+
+    /**
+     * The price ran out and the invoice is still unpaid: the payments are short ("short"), the full amount arrived
+     * with part of it after the price ran out ("late"), or a full payment in time did not get its confirmations
+     * within the monitoring period ("unconfirmed"). The transaction becomes Error, the invoice gets a note, and the
+     * row stops asking the customer to pay. The records come first: when they fail, or PHP stops here, the next
+     * check does it again.
+     */
+    private function finishUnsettled(array $row, array $ev, string $kind): array
+    {
+        $store = $this->store();
+        $invoiceNote = self::unsettledText($kind, (int) $ev['eval']['received_sats'], (int) $ev['quote']['sats']);
+        if ($kind === 'unconfirmed') {
+            $this->log('warning', 'Bitcoin SV (BSV) invoice #%s has payments that failed to confirm on time.', (string) $row['invoice_id']);
+        } elseif ($kind !== 'late') {
             $invoiceNote = sprintf(
                 'Bitcoin SV (BSV) underpayment: received %s BSV of %s BSV expected to %s (tx %s). Invoice remains unpaid; no client credit was added.',
-                self::bsv($received),
-                self::bsv($quoted),
+                self::bsv((int) $ev['eval']['received_sats']),
+                self::bsv((int) $ev['quote']['sats']),
                 (string) $row['address'],
-                $txid
+                self::txidList($ev['outputs'])
             );
+        }
+        try {
+            $this->recordUnsettled($row, $ev, $kind);
+            $this->addInvoiceNoteOnce($row, $invoiceNote);
+        } catch (\Throwable $e) {
+            $this->log('warning', 'Could not write the BSV payment record: %s', $e->getMessage());
+
+            return $store->findInvoiceRowById((int) $row['id']) ?? $row;
         }
         $store->updateInvoiceRow((int) $row['id'], [
             'state' => 'review',
@@ -2502,16 +2748,8 @@ JS;
             'watch_until' => $this->watchEnd($row),
             'next_check_at' => $this->now() + self::WATCH_INTERVAL,
         ]);
-        $row = $store->findInvoiceRowById((int) $row['id']);
-        try {
-            $amount = min($this->fiatValue($row, $received), (float) $ev['total']);
-            $this->ensureRecordRow($row, $ev, 'error', $text, ['late' => 'late', 'unconfirmed' => 'invalid'][$kind] ?? 'partial', null, $amount);
-            $this->addInvoiceNote($row, $invoiceNote);
-        } catch (\Throwable $e) {
-            $this->log('warning', 'Could not write the BSV payment record: %s', $e->getMessage());
-        }
 
-        return $row;
+        return $store->findInvoiceRowById((int) $row['id']);
     }
 
     /** The end of the watch of an address: 24 hours after the price ran out, and at least a few more passes. */
@@ -2524,6 +2762,8 @@ JS;
 
     /**
      * Credits the client and pays the invoice. The invoice lock is held.
+     * The payments that count are marked first and the credit is recorded before the invoice is paid from it, so that
+     * a check that stops anywhere is finished by the next one: finishSettled().
      */
     private function settle(array $row, array $ev, object $invoice): array
     {
@@ -2534,147 +2774,370 @@ JS;
             return $this->closeOrReview($row, $fresh ?: null);
         }
 
-        $recordId = 0;
-        $oldRecordId = $row['fb_transaction_id'] === null ? 0 : (int) $row['fb_transaction_id'];
         try {
+            $row = $this->payingRecord($row, (array) ($ev['eval']['counted'] ?? []));
+            $oldRecordId = (int) ($row['fb_transaction_id'] ?? 0);
             $recordId = $this->ensureRecordRow($row, $ev, 'received', null);
-            $row = $store->findInvoiceRowById((int) $row['id']);
-            $invoiceService = $this->di['mod_service']('Invoice');
-            $total = (float) $invoiceService->getTotalWithTax($fresh);
-
-            if ((int) $row['credited'] === 0) {
-                $earlier = $oldRecordId !== 0 && $oldRecordId !== $recordId ? $store->countTransactionCredits($oldRecordId) : 0;
-                if ($store->countTransactionCredits($recordId) === 0 && $earlier === 0) {
-                    $client = $db->getExistingModelById('Client', $fresh->client_id);
-                    $description = sprintf('Bitcoin SV (BSV) payment to %s (tx %s)', (string) $row['address'], (string) ($ev['outputs'][0]['txid'] ?? ''));
-                    $this->di['mod_service']('client')->addFunds($client, $total, $description, [
-                        'amount' => $total,
-                        'description' => $description,
-                        'type' => 'transaction',
-                        'rel_id' => (string) $recordId,
-                    ]);
+            $counted = array_flip((array) ($ev['eval']['counted'] ?? []));
+            foreach ($ev['outputs'] as $o) {
+                if (isset($counted[$o['txid'] . ':' . $o['vout']])) {
+                    $store->updateOutput((int) $o['id'], ['counted' => 1]);
+                } elseif ((int) $o['noted'] !== 0) {
+                    // It was recorded together with the others when the invoice was about to be closed. The transaction
+                    // is now about what paid the invoice, so this payment gets its own.
+                    $store->updateOutput((int) $o['id'], ['noted' => 0]);
                 }
-                $store->updateInvoiceRow((int) $row['id'], ['credited' => 1]);
             }
-
-            if ($invoiceService->isInvoiceTypeDeposit($fresh)) {
-                $invoiceService->markAsPaid($fresh);
-            } else {
-                if (empty($fresh->approved)) {
-                    $invoiceService->approveInvoice($fresh, ['use_credits' => false]);
-                }
-                $invoiceService->payInvoiceWithCredits($fresh);
-            }
-
-            $after = $db->load('Invoice', (int) $invoice->id);
-            if ($after && (string) $after->status === 'paid') {
+            $over = (int) ($ev['eval']['over_sats'] ?? 0);
+            if ($over > 0) {
                 // More satoshis than the quote asked for: the invoice is paid as usual and the surplus is noted.
-                $over = (int) ($ev['eval']['over_sats'] ?? 0);
-                $newOver = $over > 0 && (int) ($row['paid_over'] ?? 0) === 0;
-                if ($newOver) {
-                    $store->updateInvoiceRow((int) $row['id'], ['paid_over' => $over, 'paid_over_fiat' => number_format((float) $ev['eval']['over_fiat'], 2, '.', '')]);
-                    $row = $store->findInvoiceRowById((int) $row['id']);
-                }
-                $this->ensureRecordRow($row, $ev, 'processed', null, 'confirmed');
-                $store->updateInvoiceRow((int) $row['id'], [
-                    'state' => 'paid',
-                    'paid_at' => $this->now(),
-                    'watch_until' => $this->watchEnd($row),
-                    'next_check_at' => $this->now() + self::WATCH_INTERVAL,
+                $store->updateInvoiceRow((int) $row['id'], ['paid_over' => $over, 'paid_over_fiat' => number_format((float) $ev['eval']['over_fiat'], 2, '.', '')]);
+            }
+            if ($store->transactionCredit($recordId) === null && ($oldRecordId === 0 || $store->transactionCredit($oldRecordId) === null)) {
+                $total = (float) $this->di['mod_service']('Invoice')->getTotalWithTax($fresh);
+                $client = $db->getExistingModelById('Client', $fresh->client_id);
+                $description = sprintf('Bitcoin SV (BSV) payment to %s (tx %s)', (string) $row['address'], strtok((string) (array_key_first($counted) ?? $ev['outputs'][0]['txid']), ':'));
+                $this->di['mod_service']('client')->addFunds($client, $total, $description, [
+                    'amount' => $total,
+                    'description' => $description,
+                    'type' => 'transaction',
+                    'rel_id' => (string) $recordId,
                 ]);
-                $this->log('info', 'Bitcoin SV (BSV) payment settled invoice #%s', (string) $invoice->id);
-                $counted = array_flip((array) ($ev['eval']['counted'] ?? []));
-                if ($newOver) {
-                    $receivedSats = 0;
-                    foreach ($ev['outputs'] as $o) {
-                        if (isset($counted[$o['txid'] . ':' . $o['vout']])) {
-                            $receivedSats += (int) $o['sats'];
+            }
+            $store->updateInvoiceRow((int) $row['id'], ['credited' => 1]);
+        } catch (\Throwable $e) {
+            $this->settleFailed($row, $ev, $e);
+
+            return $store->findInvoiceRowById((int) $row['id']);
+        }
+
+        return $this->payFromCredit($store->findInvoiceRowById((int) $row['id']), $fresh, $ev);
+    }
+
+    /**
+     * The transaction of the invoice has to be the one of a payment that pays it. When it belongs to a later payment,
+     * and the one that pays had dropped and got its own when it came back, that one is used. The later payment is then
+     * recorded for itself.
+     */
+    private function payingRecord(array $row, array $counted): array
+    {
+        $store = $this->store();
+        $main = $row['fb_transaction_id'] === null ? null : $this->di['db']->load('Transaction', (int) $row['fb_transaction_id']);
+        if ($main === null || in_array((string) $main->txn_id, $counted, true) || $store->transactionCredit((int) $main->id) !== null) {
+            return $row;
+        }
+        $paying = null;
+        foreach ($counted as $ref) {
+            $own = $this->findTransaction((string) $ref);
+            if ($own === null) {
+                // The transaction of the invoice can get the id of this payment.
+                return $row;
+            }
+            if ($paying === null && (string) $own->status !== 'processed' && $store->transactionCredit((int) $own->id) === null) {
+                $paying = (int) $own->id;
+            }
+        }
+        if ($paying === null) {
+            return $row;
+        }
+        $store->updateInvoiceRow((int) $row['id'], ['fb_transaction_id' => $paying]);
+
+        return $store->findInvoiceRowById((int) $row['id']) ?? $row;
+    }
+
+    private function settleFailed(array $row, array $ev, \Throwable $e): void
+    {
+        $this->log('warning', 'Bitcoin SV (BSV) settlement of invoice #%s failed: %s', (string) $row['invoice_id'], $e->getMessage());
+        try {
+            $this->ensureRecordRow($this->store()->findInvoiceRowById((int) $row['id']) ?? $row, $ev, 'error', substr($e->getMessage(), 0, 500));
+        } catch (\Throwable) {
+            // The next check tries again.
+        }
+    }
+
+    /**
+     * An open row whose settlement did not reach its end: PHP stopped, or FOSSBilling failed. When the client has the
+     * credit the invoice is paid from it, and otherwise the payments are judged again.
+     */
+    private function finishSettled(array $row, ?object $invoice): array
+    {
+        $this->markEarlierPayments($row);
+        if ((string) $row['state'] !== 'open') {
+            return $row;
+        }
+        $store = $this->store();
+        if ((int) $row['credited'] !== 1) {
+            $marked = array_filter($store->listOutputs((int) $row['id']), static fn (array $o): bool => (int) $o['counted'] === 1);
+            if ($marked === []) {
+                return $row;
+            }
+            if ($row['fb_transaction_id'] === null || $store->transactionCredit((int) $row['fb_transaction_id']) === null) {
+                $store->updateInvoiceRow((int) $row['id'], ['paid_over' => 0, 'paid_over_fiat' => null]);
+                foreach ($marked as $o) {
+                    $store->updateOutput((int) $o['id'], ['counted' => 0]);
+                }
+
+                return $store->findInvoiceRowById((int) $row['id']);
+            }
+            $store->updateInvoiceRow((int) $row['id'], ['credited' => 1]);
+            $row = $store->findInvoiceRowById((int) $row['id']);
+        }
+
+        return $this->payFromCredit($row, $invoice);
+    }
+
+    /**
+     * Version 1.2.2 does not mark the payments that paid an invoice, or that it recorded when it closed one, and PHP
+     * can go on with it for a while after an update. The transaction of the invoice names them. Later payments have a
+     * transaction of their own, or none yet.
+     */
+    private function markEarlierPayments(array $row): void
+    {
+        $paid = $this->settledByGateway($row);
+        if ($row['fb_transaction_id'] === null || (!$paid && ((string) $row['state'] !== 'review' || empty($row['outcome'])))) {
+            return;
+        }
+        $outputs = $this->store()->listOutputs((int) $row['id']);
+        $marked = array_filter($outputs, static fn (array $o): bool => $paid ? (int) $o['counted'] === 1 : (int) $o['noted'] !== 0);
+        if ($outputs === [] || $marked !== []) {
+            return;
+        }
+        $record = $this->di['db']->load('Transaction', (int) $row['fb_transaction_id']);
+        if (!$record || (!$paid && (string) $record->txn_status === 'dropped')) {
+            // All its payments had dropped: the ones that come back are recorded again.
+            return;
+        }
+        foreach ($outputs as $o) {
+            $ref = $o['txid'] . ':' . $o['vout'];
+            if (!str_contains((string) $record->note, $ref . ' ')) {
+                continue;
+            }
+            $own = $this->findTransaction($ref);
+            if ($own === null || (int) $own->id === (int) $record->id) {
+                $this->store()->updateOutput((int) $o['id'], [$paid ? 'counted' : 'noted' => 1]);
+            }
+        }
+    }
+
+    /**
+     * The payment is in the client's balance: the invoice is paid from it and the transaction gets its final state.
+     * FOSSBilling can have paid the invoice from the balance already, in its own cron run or before it failed.
+     */
+    private function payFromCredit(array $row, ?object $invoice, ?array $ev = null): array
+    {
+        $store = $this->store();
+        $invoiceId = (int) $row['invoice_id'];
+        $invoiceService = $this->di['mod_service']('Invoice');
+        try {
+            $deposit = $invoice !== null && $invoiceService->isInvoiceTypeDeposit($invoice);
+            $failed = null;
+            if ($invoice !== null && (string) $invoice->status === 'unpaid') {
+                try {
+                    if ($deposit) {
+                        $invoiceService->markAsPaid($invoice);
+                    } elseif ($store->invoiceCharged($invoiceId, (int) $row['fb_transaction_id'])) {
+                        // FOSSBilling took the money from the balance and did not reach the invoice: only that is left.
+                        $invoiceService->markAsPaid($invoice, false, true);
+                    } else {
+                        if (empty($invoice->approved)) {
+                            $invoiceService->approveInvoice($invoice, ['use_credits' => false]);
                         }
+                        $invoiceService->payInvoiceWithCredits($invoice);
                     }
-                    $this->addInvoiceNote($row, sprintf(
-                        'Bitcoin SV (BSV) overpayment: received %s BSV; expected %s BSV to %s (tx %s). Invoice credited for the invoice total only.',
-                        self::bsv($receivedSats),
-                        self::bsv((int) $ev['quote']['sats']),
-                        (string) $row['address'],
-                        (string) ($ev['outputs'][0]['txid'] ?? '')
-                    ));
-                    $this->log('info', 'Bitcoin SV (BSV) payment for invoice #%s was over the amount due: %s', (string) $invoice->id, self::paidOverMessage($over, (float) $ev['eval']['over_fiat'], (string) $ev['currency']));
+                } catch (\Throwable $e) {
+                    $failed = $e;
                 }
-                // Money that arrived but was not part of the payment (late, or not confirmed enough) is the client's credit.
-                foreach ($ev['outputs'] as $o) {
-                    if (!isset($counted[$o['txid'] . ':' . $o['vout']])) {
-                        $this->recordStray($store->findInvoiceRowById((int) $row['id']) ?? $row, $o, $after);
-                    }
-                }
-            } else {
-                // The money was received and credited. The invoice cannot be paid from the balance now.
-                $this->ensureRecordRow(
-                    $row,
-                    $ev,
-                    'processed',
-                    null,
-                    'confirmed',
-                    $this->recordNote($row, $ev) . "\n" . 'This payment is in the client\'s balance, which does not cover what the invoice asks for now.'
-                );
-                $store->updateInvoiceRow((int) $row['id'], ['state' => 'review']);
+                $invoice = $this->di['db']->load('Invoice', $invoiceId) ?: null;
+            }
+            $ev ??= $invoice === null ? null : $this->evaluateRow($row, $invoice);
+            if ($ev === null || $ev['outputs'] === []) {
+                $ev = $this->plainEv($row, array_values(array_filter($store->listOutputs((int) $row['id']), static fn (array $o): bool => (int) $o['counted'] === 1)));
+            }
+            $status = $invoice === null ? 'deleted' : (string) $invoice->status;
+            if ($failed !== null && $status === 'unpaid') {
+                $this->settleFailed($row, $ev, $failed);
+
+                return $store->findInvoiceRowById((int) $row['id']);
+            }
+            if ($failed !== null) {
+                // The invoice is paid. What failed came after that, for example the setup of an ordered service.
+                $this->log('warning', 'Bitcoin SV (BSV) payment settled invoice #%s, then an error occurred: %s', (string) $invoiceId, $failed->getMessage());
+            }
+
+            $text = match (true) {
+                // Marked paid by hand, or paid another way, while the payment was already in the client's balance.
+                $status === 'paid' && !$deposit && !$store->invoiceCharged($invoiceId, (int) $row['fb_transaction_id']) => self::CREDIT_TEXT,
+                $status === 'paid' => null,
+                $status === 'unpaid' => 'This payment is in the client\'s balance, which does not cover what the invoice asks for now.',
+                default => 'This payment is in the client\'s balance. The invoice is "' . $status . '". It was not marked paid; please review.',
+            };
+            $credit = $store->transactionCredit((int) $row['fb_transaction_id']);
+            $note = $text === null ? null : ($text === self::CREDIT_TEXT ? $text . "\n" . $this->recordNote($row, $ev) : $this->recordNote($row, $ev) . "\n" . $text);
+            $this->ensureRecordRow($row, $ev, 'processed', null, 'confirmed', $note, $credit);
+            $this->noteOverpayment($row);
+            $store->updateInvoiceRow((int) $row['id'], [
+                'state' => $text === null ? 'paid' : 'review',
+                'watch_until' => $this->watchEnd($row),
+                'next_check_at' => $this->now() + self::WATCH_INTERVAL,
+            ] + ($text === null ? ['paid_at' => $this->now()] : []));
+            if ($text === null) {
+                $this->log('info', 'Bitcoin SV (BSV) payment settled invoice #%s', (string) $invoiceId);
             }
         } catch (\Throwable $e) {
-            $this->log('warning', 'Bitcoin SV (BSV) settlement of invoice #%s failed: %s', (string) $invoice->id, $e->getMessage());
-            try {
-                $this->ensureRecordRow($store->findInvoiceRowById((int) $row['id']) ?? $row, $ev, 'error', substr($e->getMessage(), 0, 500));
-            } catch (\Throwable) {
-                // The next check tries again.
+            // The credit stands. The next check goes on from here.
+            $this->log('warning', 'Bitcoin SV (BSV) settlement of invoice #%s failed: %s', (string) $invoiceId, $e->getMessage());
+
+            return $store->findInvoiceRowById((int) $row['id']);
+        }
+        // Money that arrived but was not part of the payment (late, or not confirmed enough) is the client's credit.
+        $row = $store->findInvoiceRowById((int) $row['id']);
+        $this->recordStrays($row);
+
+        return $row;
+    }
+
+    /** The invoice was paid with more satoshis than the quote asked for: an invoice note says how much came in. */
+    private function noteOverpayment(array $row): void
+    {
+        $over = (int) ($row['paid_over'] ?? 0);
+        if ($over <= 0) {
+            return;
+        }
+        $counted = array_values(array_filter($this->store()->listOutputs((int) $row['id']), static fn (array $o): bool => (int) $o['counted'] === 1));
+        $this->addInvoiceNoteOnce($row, sprintf(
+            'Bitcoin SV (BSV) overpayment: received %s BSV; expected %s BSV to %s (tx %s). Invoice credited for the invoice total only.',
+            self::bsv(array_sum(array_map(static fn (array $o): int => (int) $o['sats'], $counted))),
+            self::bsv((int) $row['quote_sats']),
+            (string) $row['address'],
+            self::txidList($counted)
+        ));
+        $this->log('info', 'Bitcoin SV (BSV) payment for invoice #%s was over the amount due: %s', (string) $row['invoice_id'], self::paidOverMessage($over, (float) ($row['paid_over_fiat'] ?? 0), (string) ($row['quote_currency'] ?? '')));
+    }
+
+    /** The invoice of this row was paid by this gateway: with a payment to this address, or to another one it gave out. */
+    private function invoicePaidByGateway(array $row): bool
+    {
+        if ($this->settledByGateway($row)) {
+            return true;
+        }
+        foreach ($this->store()->listInvoiceRows((int) $row['gateway_id'], (int) $row['invoice_id'], (string) $row['network']) as $other) {
+            if ($this->settledByGateway($other)) {
+                return true;
             }
         }
 
-        return $store->findInvoiceRowById((int) $row['id']);
+        return false;
+    }
+
+    /**
+     * Records each payment on the chain that did not pay the invoice and is in no transaction yet.
+     *
+     * @return bool true while a payment still waits: for its confirmations, or because its record could not be written
+     */
+    private function recordStrays(array $row): bool
+    {
+        $waiting = false;
+        foreach (array_column($this->presentOutputs((int) $row['id']), 'id') as $id) {
+            // Read again for each one: a payment can be recorded together with the one before it.
+            $o = array_column($this->presentOutputs((int) $row['id']), null, 'id')[$id] ?? null;
+            if ($o === null || (int) $o['counted'] === 1 || (int) $o['noted'] !== 0) {
+                continue;
+            }
+            try {
+                // Not the invoice as it was at the start of the cron run: settling other invoices can take minutes.
+                $invoice = $this->di['db']->load('Invoice', (int) $row['invoice_id']) ?: null;
+                if (!$this->recordStray($this->store()->findInvoiceRowById((int) $row['id']) ?? $row, $o, $invoice)) {
+                    $waiting = true;
+                }
+            } catch (\Throwable $e) {
+                $this->log('warning', 'Could not write the BSV payment record: %s', $e->getMessage());
+                $waiting = true;
+            }
+        }
+
+        return $waiting;
     }
 
     /**
      * Money that came in after the invoice was paid or closed, as a transaction of its own (one per output).
-     * When the invoice is already paid the money is added to the client's balance with a note. For any other
-     * invoice state it is an Error transaction for the merchant to look at.
+     * When the invoice was paid by this gateway, or from the client's balance, the money is added to that balance
+     * with a note, once it has its confirmations: until then its transaction is Received. For any other invoice
+     * state it is an Error transaction for the merchant to look at.
+     *
+     * @return bool false while it waits for its confirmations
      */
-    private function recordStray(array $row, array $o, ?object $invoice): void
+    private function recordStray(array $row, array $o, ?object $invoice): bool
     {
         $db = $this->di['db'];
         $store = $this->store();
         $ref = $o['txid'] . ':' . $o['vout'];
-        $tx = $this->findTransaction($ref);
-        if ($tx !== null && in_array((string) $tx->status, ['processed', 'error'], true)) {
-            return;
-        }
         $txid = (string) $o['txid'];
+        $tx = $this->findTransaction($ref);
+        $first = $tx !== null && (int) $tx->id === (int) ($row['fb_transaction_id'] ?? 0);
+        if ($first && $this->settledByGateway($row)) {
+            // The transaction that paid the invoice still has the id of this payment, which had dropped before that.
+            $this->nameRecord($tx, array_values(array_filter($store->listOutputs((int) $row['id']), static fn (array $c): bool => (int) $c['counted'] === 1)));
+            if ((string) $tx->txn_id !== $ref) {
+                $db->store($tx);
+                $tx = null;
+                $first = false;
+            }
+        }
+        $status = $invoice === null ? 'deleted' : (string) $invoice->status;
+        $outcome = (string) ($row['outcome'] ?? '');
+        if ($tx !== null && (string) $tx->status === 'processed') {
+            $this->noteBackOnChain($row, $txid);
+            $store->updateOutput((int) $o['id'], ['noted' => 1]);
+
+            return true;
+        }
+        // PHP stopped after the money was added to the balance: that is what its transaction says, also when the invoice changed.
+        $credited = $tx !== null && $store->transactionCredit((int) $tx->id) !== null;
+        if ($first && !$credited && $status === 'unpaid' && $outcome !== '') {
+            // The first payment of an invoice that stays unpaid had dropped and is back.
+            $together = array_merge([$o], $this->recordedTogether($row, $o));
+            foreach (array_unique(array_column($together, 'txid')) as $back) {
+                // Before they are marked as recorded: a check that stops in between writes the notes again.
+                $this->noteBackOnChain($row, (string) $back);
+            }
+            $this->recordUnsettled($row, $this->plainEv($row, $together), $outcome);
+            $store->updateOutput((int) $o['id'], ['noted' => 1]);
+
+            return true;
+        }
+
         $outputLine = $ref . ' ' . $o['sats'] . ' sats (' . ($o['height'] === null ? 'unconfirmed' : 'block ' . $o['height']) . ')';
         $note = sprintf('Bitcoin SV (BSV) payment to %s. Received %s BSV. Outputs: %s', (string) $row['address'], self::bsv((int) $o['sats']), $outputLine);
         if ($tx === null) {
             $tx = $this->newTransaction($row, $ref, $note);
-            if ($row['fb_transaction_id'] === null) {
-                $store->updateInvoiceRow((int) $row['id'], ['fb_transaction_id' => (int) $tx->id]);
-            }
         }
-        $status = $invoice === null ? 'deleted' : (string) $invoice->status;
+        if ($row['fb_transaction_id'] === null) {
+            $store->updateInvoiceRow((int) $row['id'], ['fb_transaction_id' => (int) $tx->id]);
+        }
         $value = $this->fiatValue($row, (int) $o['sats']);
         $tx->currency = (string) ($row['quote_currency'] ?? '');
         $tx->updated_at = date('Y-m-d H:i:s');
-        $paidByGateway = (string) $row['state'] === 'paid' || (int) $row['credited'] === 1;
+        $paidByGateway = $status === 'paid' && ($this->invoicePaidByGateway($row) || $store->invoiceCharged((int) $row['invoice_id']));
         $topUp = false;
-        if ($status === 'paid' && $value > 0 && $invoice !== null && !$paidByGateway) {
+        $waiting = false;
+        if ($status === 'paid' && $value > 0 && !$credited && !$this->outputSettled($row, $o)) {
+            // Not confirmed enough yet: it is looked at again on the next watch pass.
+            $tx->txn_status = 'seen';
+            $tx->status = 'received';
+            $tx->error = null;
+            $tx->amount = null;
+            $tx->note = $note;
+            $waiting = true;
+        } elseif ($status === 'paid' && $value > 0 && !$paidByGateway && !$credited) {
             // The invoice was marked paid by hand: the money is recorded, not added to the client's balance.
             $tx->txn_status = 'confirmed';
             $tx->status = 'processed';
             $tx->error = null;
             $tx->amount = number_format($value, 2, '.', '');
             $tx->note = 'The invoice was marked paid by hand before this payment was recorded, so it was not added to the client\'s balance. Check whether the client also paid another way.' . "\n" . $note;
-        } elseif ($status === 'paid' && $value > 0 && $invoice !== null && !$this->outputSettled($row, $o)) {
-            // Not confirmed enough yet: it is looked at again on the next watch pass.
-            $tx->txn_status = 'seen';
-            $tx->status = 'received';
-            $tx->error = null;
-            $tx->note = $note;
-        } elseif ($status === 'paid' && $value > 0 && $invoice !== null) {
+        } elseif ($credited || ($status === 'paid' && $value > 0)) {
             $description = sprintf('Bitcoin SV (BSV) payment to %s (tx %s)', (string) $row['address'], $txid);
-            if ($store->countTransactionCredits((int) $tx->id) === 0) {
+            if (!$credited) {
                 $client = $db->getExistingModelById('Client', $invoice->client_id);
                 $this->di['mod_service']('client')->addFunds($client, $value, $description, [
                     'amount' => $value,
@@ -2687,12 +3150,11 @@ JS;
             $tx->status = 'processed';
             $tx->error = null;
             $tx->amount = number_format($value, 2, '.', '');
-            $tx->note = 'The invoice was already paid; this payment is kept as the client\'s credit. Send it back from your wallet if they ask.' . "\n" . $note;
+            $tx->note = self::CREDIT_TEXT . "\n" . $note;
             $this->log('warning', 'Bitcoin SV (BSV) transaction %s arrived after invoice #%s was paid; %s %s added to the client\'s credit.', $txid, (string) $row['invoice_id'], number_format($value, 2, '.', ''), (string) ($row['quote_currency'] ?? ''));
         } else {
             $tx->txn_status = 'seen';
             $tx->status = 'error';
-            $outcome = $row['outcome'] ?? null;
             $topUp = $status === 'unpaid' && in_array($outcome, ['short', 'late'], true);
             if ($topUp) {
                 // A payment after the price ran out on an invoice that closed short or late: the text says
@@ -2707,16 +3169,49 @@ JS;
             $tx->note = $note;
         }
         $db->store($tx);
-        if ($topUp) {
-            $this->addInvoiceNote($row, $tx->error . ' (tx ' . $txid . ')');
+        if ($waiting) {
+            return false;
         }
+        if ($topUp) {
+            $this->addInvoiceNoteOnce($row, $tx->error . ' (tx ' . $txid . ')');
+        } else {
+            $this->noteBackOnChain($row, $txid);
+        }
+        $store->updateOutput((int) $o['id'], ['noted' => 1]);
+
+        return true;
+    }
+
+    /**
+     * The block of a payment, or null when the check that runs now did not find it in that block. A payment can leave
+     * the chain or move to another block, so what an earlier check stored is not enough to add money for it.
+     */
+    private function blockOf(array $o): ?int
+    {
+        $block = $this->found[(int) $o['bsv_invoice_id']][(string) $o['txid']] ?? null;
+
+        return $block !== null && $o['height'] !== null && (int) $o['height'] === $block ? $block : null;
+    }
+
+    /** The payments that count were all found by the check that runs now. Without one the next check pays the invoice. */
+    private function foundNow(array $ev): bool
+    {
+        $counted = array_flip((array) $ev['eval']['counted']);
+        foreach ($ev['outputs'] as $o) {
+            if (isset($counted[$o['txid'] . ':' . $o['vout']]) && $this->blockOf($o) === null) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /** An output has the confirmations the Policy Speed asks for, counted from the chain height. */
     private function outputSettled(array $row, array $o): bool
     {
         $min = $this->minConfirmations;
-        if ($o['height'] === null) {
+        $block = $this->blockOf($o);
+        if ($block === null) {
             return false;
         }
         if ($min <= 1) {
@@ -2728,38 +3223,7 @@ JS;
             return false;
         }
 
-        return $tip - (int) $o['height'] + 1 >= $min;
-    }
-
-    /**
-     * Money that came in after an invoice was paid by this gateway is credited once it has enough confirmations.
-     * Until then its transaction stays Received and is looked at again.
-     *
-     * @return bool true while such money still waits
-     */
-    private function settlePendingStrays(array $row, ?object $invoice): bool
-    {
-        if ((string) $row['state'] !== 'paid' || $invoice === null) {
-            return false;
-        }
-        $waiting = false;
-        foreach ($this->presentOutputs((int) $row['id']) as $o) {
-            $tx = $this->findTransaction($o['txid'] . ':' . $o['vout']);
-            if ($tx === null || (string) $tx->status !== 'received' || (int) $tx->id === (int) ($row['fb_transaction_id'] ?? 0)) {
-                continue;
-            }
-            try {
-                $this->recordStray($row, $o, $invoice);
-            } catch (\Throwable $e) {
-                $this->log('warning', 'Could not write the BSV payment record: %s', $e->getMessage());
-            }
-            $tx = $this->findTransaction($o['txid'] . ':' . $o['vout']);
-            if ($tx !== null && (string) $tx->status === 'received') {
-                $waiting = true;
-            }
-        }
-
-        return $waiting;
+        return $tip - $block + 1 >= $min;
     }
 
     /**
@@ -2813,17 +3277,24 @@ JS;
             return $row;
         }
 
-        $store->updateInvoiceRow((int) $row['id'], ['state' => 'review']);
+        $store->updateInvoiceRow((int) $row['id'], [
+            'state' => 'review',
+            'watch_until' => $this->watchEnd($row),
+            'next_check_at' => $this->now() + self::WATCH_INTERVAL,
+        ]);
         $row = $store->findInvoiceRowById((int) $row['id']);
-        foreach ($present as $o) {
-            try {
-                $this->recordStray($row, $o, $invoice);
-            } catch (\Throwable $e) {
-                $this->log('warning', 'Could not write the BSV payment record: %s', $e->getMessage());
+        try {
+            $tx = $row['fb_transaction_id'] === null ? null : $this->di['db']->load('Transaction', (int) $row['fb_transaction_id']);
+            if ($tx !== null && (string) $tx->status !== 'processed') {
+                $this->nameRecord($tx, $present);
+                $this->di['db']->store($tx);
             }
+        } catch (\Throwable $e) {
+            $this->log('warning', 'Could not write the BSV payment record: %s', $e->getMessage());
         }
+        $this->recordStrays($row);
 
-        return $row;
+        return $store->findInvoiceRowById((int) $row['id']);
     }
 
     private function requoteDue(array $row): bool
@@ -2899,9 +3370,20 @@ JS;
     public function pageStatus(int $invoiceId, string $token, string $action): array
     {
         $this->store()->ensureSchema();
-        $row = $invoiceId > 0 ? $this->store()->findInvoiceRow($this->gatewayId(), $invoiceId, $this->network()) : null;
-        if ($row === null || !hash_equals($this->statusToken($invoiceId, (string) $row['address']), $token)) {
+        if ($invoiceId <= 0) {
             return ['stale' => true];
+        }
+        $row = $this->store()->findInvoiceRow($this->gatewayId(), $invoiceId, $this->network());
+        if ($row === null || !hash_equals($this->statusToken($invoiceId, (string) $row['address']), $token)) {
+            // A page that could not show an address when it was opened has a key without one.
+            if (!hash_equals($this->statusToken($invoiceId, ''), $token)) {
+                return ['stale' => true];
+            }
+            if ($row === null || $this->spent($row)) {
+                $invoice = $this->di['db']->load('Invoice', $invoiceId);
+
+                return $invoice ? $this->viewForBrowser($this->pageView($invoice, true)[0]) : ['stale' => true];
+            }
         }
         $mode = $action === 'requote' ? 'requote' : 'poll';
         if ($action === 'requote' && !$this->requoteDue($row)) {
@@ -2993,26 +3475,36 @@ JS;
                         if ($row === null) {
                             continue;
                         }
-                        $invoice = $this->di['db']->load('Invoice', (int) $row['invoice_id']);
-                        if ($watch) {
-                            if (in_array($row['state'], ['paid', 'closed'], true) || ($row['state'] === 'review' && !empty($row['outcome']))) {
-                                $work[(string) $row['address']] = [$row, $invoice ?: null];
+                        unset($this->found[(int) $row['id']]);
+                        try {
+                            $invoice = $this->di['db']->load('Invoice', (int) $row['invoice_id']);
+                            if ($watch) {
+                                if (in_array($row['state'], ['paid', 'closed', 'review'], true)) {
+                                    $this->markEarlierPayments($row);
+                                    $work[(string) $row['address']] = [$row, $invoice ?: null];
+                                }
+                                continue;
                             }
-                            continue;
+                            $row = $this->finishSettled($row, $invoice ?: null);
+                            if ($row['state'] !== 'open') {
+                                continue;
+                            }
+                            if (!$invoice || (string) $invoice->status !== 'unpaid') {
+                                if ((int) $row['credited'] !== 1) {
+                                    $this->refreshThenClose($row, $invoice ?: null, 'admin');
+                                }
+                                continue;
+                            }
+                            $work[(string) $row['address']] = [$row, $invoice];
+                        } catch (\Throwable $e) {
+                            $this->checkFailed($row, $e);
                         }
-                        if ($row['state'] !== 'open') {
-                            continue;
-                        }
-                        if (!$invoice || (string) $invoice->status !== 'unpaid') {
-                            $this->refreshThenClose($row, $invoice ?: null, 'admin');
-                            continue;
-                        }
-                        $work[(string) $row['address']] = [$row, $invoice];
                     }
                     if ($work === []) {
                         continue;
                     }
 
+                    $checkedAt = $this->now();
                     try {
                         $histories = $api->historyAll(array_keys($work));
                     } catch (Payment_Adapter_Bitcoinsv_TemporaryError $e) {
@@ -3026,12 +3518,17 @@ JS;
                     $ready = [];
                     $merged = [];
                     foreach ($work as $address => [$row, $invoice]) {
-                        $h = $histories[$address] ?? null;
-                        if ($h === null || empty($h['ok'])) {
-                            $this->noteTemporary($row, new Payment_Adapter_Bitcoinsv_TemporaryError('The chain data provider returned no history for the address.'));
+                        try {
+                            $h = $histories[$address] ?? null;
+                            if ($h === null || empty($h['ok'])) {
+                                $this->noteTemporary($row, new Payment_Adapter_Bitcoinsv_TemporaryError('The chain data provider returned no history for the address.'));
+                                continue;
+                            }
+                            $fetch = $this->txidsToFetch($row, $h);
+                        } catch (\Throwable $e) {
+                            $this->checkFailed($row, $e);
                             continue;
                         }
-                        $fetch = $this->txidsToFetch($row, $h);
                         $ready[$address] = [$row, $invoice, $h];
                         foreach ($fetch as $txid) {
                             $merged[$txid] = true;
@@ -3051,22 +3548,25 @@ JS;
                     }
 
                     foreach ($ready as [$row, $invoice, $h]) {
-                        $before = count($store->listOutputs((int) $row['id']));
-                        $resolved = $this->applyChainData($row, $h, $txs) && ($h['complete'] ?? true);
-                        $row = $store->findInvoiceRowById((int) $row['id']);
-                        if ($watch) {
-                            $this->afterWatch($row, $invoice, $before);
-                            continue;
+                        try {
+                            $resolved = $this->applyChainData($row, $h, $txs) && ($h['complete'] ?? true);
+                            $row = $store->findInvoiceRowById((int) $row['id']);
+                            if ($watch) {
+                                $this->afterWatch($row, $invoice, $resolved ? $checkedAt : null);
+                                continue;
+                            }
+                            $delayed = !($h['complete'] ?? true);
+                            if ($delayed) {
+                                $row = $this->noteTemporary($row, new Payment_Adapter_Bitcoinsv_TemporaryError('Only a provider that sees confirmed payments answered.'));
+                            }
+                            // An incomplete answer keeps the wait that noteTemporary() set.
+                            $this->evaluateAndSettle($row, $invoice, [
+                                'mode' => 'batch', 'checked' => !$delayed, 'checked_at' => $checkedAt, 'resolved' => $resolved,
+                                'delayed' => $delayed, 'history_ok' => $resolved,
+                            ]);
+                        } catch (\Throwable $e) {
+                            $this->checkFailed($row, $e);
                         }
-                        $delayed = !($h['complete'] ?? true);
-                        if ($delayed) {
-                            $row = $this->noteTemporary($row, new Payment_Adapter_Bitcoinsv_TemporaryError('Only a provider that sees confirmed payments answered.'));
-                        }
-                        // An incomplete answer keeps the wait that noteTemporary() set.
-                        $this->evaluateAndSettle($row, $invoice, [
-                            'mode' => 'batch', 'checked' => !$delayed, 'resolved' => $resolved,
-                            'delayed' => $delayed, 'history_ok' => $resolved,
-                        ]);
                     }
                 } finally {
                     foreach ($locked as $name) {
@@ -3074,6 +3574,17 @@ JS;
                     }
                 }
             }
+        }
+    }
+
+    /** The check of one invoice failed: it is made again later, and the other invoices of the pass are checked. */
+    private function checkFailed(array $row, \Throwable $e): void
+    {
+        $this->log('warning', 'Bitcoin SV (BSV) check of invoice #%s failed: %s', (string) $row['invoice_id'], $e->getMessage());
+        try {
+            $this->noteTemporary($row, new Payment_Adapter_Bitcoinsv_TemporaryError($e->getMessage()));
+        } catch (\Throwable) {
+            // The database does not answer. The next pass checks the invoice again.
         }
     }
 
@@ -3092,43 +3603,45 @@ JS;
 
     /**
      * A paid or closed row was checked again. New money is recorded as a transaction of its own.
+     * $checkedAt is the time the chain was asked, or null when the answer was not complete: the row is then read
+     * again, also after the end of its watch. The time is written last, so that a check that stops is made again.
      */
-    private function afterWatch(array $row, ?object $invoice, int $outputsBefore): void
+    private function afterWatch(array $row, ?object $invoice, ?int $checkedAt): void
     {
         $store = $this->store();
         $now = $this->now();
-        $store->updateInvoiceRow((int) $row['id'], [
-            'next_check_at' => $now + self::WATCH_INTERVAL,
-            'last_check_ok_at' => $now,
-            'check_errors' => 0,
-            'last_error' => null,
-        ]);
         $waiting = $row['state'] === 'paid' && $this->trackConfirmations($row);
-        $this->recordNewOutputs($row, $invoice, $outputsBefore);
-        $fresh = $store->findInvoiceRowById((int) $row['id']) ?? $row;
-        if ($this->settlePendingStrays($fresh, $invoice)) {
-            $waiting = true;
+        $waiting = $this->recordNewOutputs($row, $invoice) || $waiting;
+        $row = $store->findInvoiceRowById((int) $row['id']) ?? $row;
+        $fields = $checkedAt === null ? [] : ['last_check_ok_at' => $checkedAt, 'check_errors' => 0, 'last_error' => null];
+        if ($row['state'] !== 'open') {
+            $fields['next_check_at'] = $now + self::WATCH_INTERVAL;
+            if ($waiting) {
+                // Payments of a paid invoice are read until each has 6 confirmations, and others until they are recorded.
+                $fields['watch_until'] = max((int) ($row['watch_until'] ?? 0), $now + 2 * self::WATCH_INTERVAL);
+            }
         }
-        if ($waiting) {
-            // Payments of a paid invoice are read until each has 6 confirmations.
-            $store->updateInvoiceRow((int) $row['id'], ['watch_until' => max((int) ($fresh['watch_until'] ?? 0), $now + 2 * self::WATCH_INTERVAL)]);
-        }
+        $store->updateInvoiceRow((int) $row['id'], $fields);
     }
 
-    private function recordNewOutputs(array $row, ?object $invoice, int $outputsBefore): void
+    /**
+     * Payments on the chain that did not pay the invoice and are in no transaction yet: new ones, ones that came
+     * back, and ones whose record was not written because the check stopped before it.
+     *
+     * @return bool true while one of them still waits
+     */
+    private function recordNewOutputs(array $row, ?object $invoice): bool
     {
         $store = $this->store();
-        $all = $store->listOutputs((int) $row['id']);
-        if (count($all) <= $outputsBefore) {
-            return;
-        }
-
         $present = $this->presentOutputs((int) $row['id']);
-        if ($row['state'] === 'closed' && $outputsBefore === 0 && $invoice !== null && (string) $invoice->status === 'unpaid') {
+        if ($present !== [] && $row['state'] === 'closed' && $invoice !== null && (string) $invoice->status === 'unpaid') {
             // Money arrived and the invoice can be paid again: the normal checks take over.
-            $store->updateInvoiceRow((int) $row['id'], ['state' => 'open', 'watch_until' => null, 'next_check_at' => 0]);
+            $this->reopen($row);
 
-            return;
+            return false;
+        }
+        if (array_filter($present, static fn (array $o): bool => (int) $o['counted'] !== 1 && (int) $o['noted'] === 0) === []) {
+            return false;
         }
 
         $received = array_sum(array_map(static fn (array $o): int => (int) $o['sats'], $present));
@@ -3139,23 +3652,25 @@ JS;
         $row = $store->findInvoiceRowById((int) $row['id']);
         if (($row['outcome'] ?? null) === 'short' && $row['state'] === 'review' && $invoice !== null
             && (string) $invoice->status === 'unpaid' && $row['quote_sats'] !== null) {
-            $row = $this->rejudgeShort($row, $invoice);
-        }
-        foreach (array_slice($all, $outputsBefore) as $o) {
-            if ((int) $o['present'] !== 1) {
-                continue;
-            }
             try {
-                $this->recordStray($row, $o, $invoice);
+                $row = $this->rejudgeShort($row, $invoice);
+                if ($row['state'] !== 'review') {
+                    return false;
+                }
             } catch (\Throwable $e) {
                 $this->log('warning', 'Could not write the BSV payment record: %s', $e->getMessage());
+
+                return true;
             }
         }
+
+        return $this->recordStrays($row);
     }
 
     /**
      * New money reached a row that closed short: all its payments are judged again. When they now reach the amount,
-     * the row is recorded as paid late. The invoice is never paid by this.
+     * the row is recorded as paid late. When the payments made in time alone reach it (one was dropped for a while and
+     * is back), the row is opened again and the normal checks decide.
      */
     private function rejudgeShort(array $row, object $invoice): array
     {
@@ -3165,17 +3680,14 @@ JS;
         if ($minAccept === null || $received < (int) $minAccept) {
             return $row;
         }
-        $store = $this->store();
-        $store->updateInvoiceRow((int) $row['id'], ['outcome' => 'late']);
-        $row = $store->findInvoiceRowById((int) $row['id']);
-        try {
-            $amount = min($this->fiatValue($row, $received), (float) $ev['total']);
-            $this->ensureRecordRow($row, $ev, 'error', self::LATE_TEXT, 'late', null, $amount);
-        } catch (\Throwable $e) {
-            $this->log('warning', 'Could not write the BSV payment record: %s', $e->getMessage());
+        if ((int) $ev['eval']['on_time_sats'] >= (int) $minAccept) {
+            return $this->reopen($row);
         }
+        $amount = min($this->fiatValue($row, $received), (float) $ev['total']);
+        $this->ensureRecordRow($row, $ev, 'error', self::LATE_TEXT, 'late', null, $amount);
+        $this->store()->updateInvoiceRow((int) $row['id'], ['outcome' => 'late']);
 
-        return $row;
+        return $this->store()->findInvoiceRowById((int) $row['id']);
     }
 
     /**
@@ -3201,7 +3713,8 @@ JS;
         }
         $waiting = false;
         foreach ($pending as $o) {
-            if ($o['height'] !== null && $tip - (int) $o['height'] + 1 >= self::SETTLED_CONFIRMATIONS) {
+            $block = $this->blockOf($o);
+            if ($block !== null && $tip - $block + 1 >= self::SETTLED_CONFIRMATIONS) {
                 $store->updateOutput((int) $o['id'], ['conf6_at' => $this->now()]);
             } else {
                 $waiting = true;
@@ -3212,17 +3725,27 @@ JS;
     }
 
     /**
-     * An address without any payment is watched until 24 hours after its price ran out. Then it is left alone.
+     * An address without any payment is watched until 24 hours after its price ran out, and until a check made after
+     * that has answered. Then it is left alone.
      */
     private function expireDormant(int $gatewayId, int $now): void
     {
         $store = $this->store();
-        $cutoff = $now - (self::QUOTE_TTL + self::MONITOR);
-        foreach ($store->listStaleOpenRows($gatewayId, $cutoff) as $row) {
-            if ($this->presentOutputs((int) $row['id']) !== []) {
+        $monitored = self::QUOTE_TTL + self::MONITOR;
+        foreach ($store->listStaleOpenRows($gatewayId, $now - $monitored, $monitored) as $listed) {
+            $lock = $this->invoiceLockName((int) $listed['invoice_id']);
+            if (!$store->lock($lock, 0)) {
                 continue;
             }
-            $store->updateInvoiceRow((int) $row['id'], ['state' => 'expired']);
+            try {
+                // A payment page can have found a payment or set a new price since the list was read.
+                $row = $store->findInvoiceRowById((int) $listed['id']);
+                if ($row !== null && $row['state'] === 'open' && $row['quote_at'] === $listed['quote_at'] && $this->presentOutputs((int) $row['id']) === []) {
+                    $store->updateInvoiceRow((int) $row['id'], ['state' => 'expired']);
+                }
+            } finally {
+                $store->unlock($lock);
+            }
         }
     }
 
@@ -3535,7 +4058,7 @@ class Payment_Adapter_Bitcoinsv_Store
     private bool $schemaReady = false;
 
     private const INVOICE_INSERT = [
-        'gateway_id', 'invoice_id', 'network', 'xpub_fp', 'addr_index', 'address', 'state',
+        'gateway_id', 'invoice_id', 'network', 'attempt', 'xpub_fp', 'addr_index', 'address', 'state',
         'next_check_at', 'created_at', 'updated_at',
     ];
     private const INVOICE_UPDATE = [
@@ -3546,9 +4069,9 @@ class Payment_Adapter_Bitcoinsv_Store
     ];
     private const OUTPUT_INSERT = [
         'bsv_invoice_id', 'txid', 'vout', 'sats', 'first_seen_at', 'prev_check_at', 'last_seen_at',
-        'present', 'height', 'block_time', 'lock_signal', 'created_at', 'updated_at',
+        'present', 'height', 'block_time', 'lock_signal', 'counted', 'noted', 'created_at', 'updated_at',
     ];
-    private const OUTPUT_UPDATE = ['present', 'height', 'block_time', 'last_seen_at', 'missing_since', 'lock_signal', 'conf6_at'];
+    private const OUTPUT_UPDATE = ['present', 'height', 'block_time', 'last_seen_at', 'missing_since', 'lock_signal', 'conf6_at', 'counted', 'noted'];
 
     public function __construct(private $di)
     {
@@ -3566,7 +4089,7 @@ class Payment_Adapter_Bitcoinsv_Store
         }
         $cache = $this->di['cache'];
         try {
-            if ($cache->getItem('bsv_gateway.schema.v5')->isHit()) {
+            if ($cache->getItem('bsv_gateway.schema.v6')->isHit()) {
                 $this->schemaReady = true;
 
                 return;
@@ -3575,7 +4098,9 @@ class Payment_Adapter_Bitcoinsv_Store
             // A broken cache only means the statements run again.
         }
 
-        $locked = $this->lock('fb:bsv:schema', 10);
+        if (!$this->lock('fb:bsv:schema', 30)) {
+            throw new Payment_Adapter_Bitcoinsv_TemporaryError('The tables of the gateway are being updated. Please try again.');
+        }
         try {
             $this->db()->executeStatement(<<<'SQL'
 CREATE TABLE IF NOT EXISTS `bsv_gateway_invoice` (
@@ -3583,6 +4108,7 @@ CREATE TABLE IF NOT EXISTS `bsv_gateway_invoice` (
   `gateway_id` INT UNSIGNED NOT NULL,
   `invoice_id` BIGINT UNSIGNED NOT NULL,
   `network` VARCHAR(4) NOT NULL,
+  `attempt` INT UNSIGNED NOT NULL DEFAULT 1,
   `xpub_fp` CHAR(16) NOT NULL,
   `addr_index` INT UNSIGNED NOT NULL,
   `address` VARCHAR(40) NOT NULL,
@@ -3616,7 +4142,7 @@ CREATE TABLE IF NOT EXISTS `bsv_gateway_invoice` (
   `created_at` DATETIME NOT NULL,
   `updated_at` DATETIME NOT NULL,
   PRIMARY KEY (`id`),
-  UNIQUE KEY `bsv_inv_gateway_invoice` (`gateway_id`, `invoice_id`, `network`),
+  UNIQUE KEY `bsv_inv_gateway_invoice` (`gateway_id`, `invoice_id`, `network`, `attempt`),
   UNIQUE KEY `bsv_inv_key_index` (`xpub_fp`, `addr_index`),
   UNIQUE KEY `bsv_inv_address` (`address`),
   KEY `bsv_inv_due` (`gateway_id`, `state`, `next_check_at`),
@@ -3639,6 +4165,8 @@ CREATE TABLE IF NOT EXISTS `bsv_gateway_output` (
   `block_time` INT UNSIGNED NULL,
   `lock_signal` TINYINT(1) NOT NULL DEFAULT 1,
   `conf6_at` INT UNSIGNED NULL,
+  `counted` TINYINT(1) NOT NULL DEFAULT 0,
+  `noted` TINYINT(1) NOT NULL DEFAULT 2,
   `created_at` DATETIME NOT NULL,
   `updated_at` DATETIME NOT NULL,
   PRIMARY KEY (`id`),
@@ -3648,7 +4176,7 @@ CREATE TABLE IF NOT EXISTS `bsv_gateway_output` (
 SQL);
             $this->migrate();
             try {
-                $item = $cache->getItem('bsv_gateway.schema.v5');
+                $item = $cache->getItem('bsv_gateway.schema.v6');
                 $item->set(1)->expiresAfter(86400);
                 $cache->save($item);
             } catch (\Throwable) {
@@ -3656,9 +4184,7 @@ SQL);
             }
             $this->schemaReady = true;
         } finally {
-            if ($locked) {
-                $this->unlock('fb:bsv:schema');
-            }
+            $this->unlock('fb:bsv:schema');
         }
     }
 
@@ -3674,6 +4200,9 @@ SQL);
         ) > 0;
         if (!$has('bsv_gateway_output', 'missing_since')) {
             $db->executeStatement('ALTER TABLE `bsv_gateway_output` ADD COLUMN `missing_since` INT UNSIGNED NULL AFTER `present`');
+        }
+        if (!$has('bsv_gateway_invoice', 'attempt')) {
+            $db->executeStatement('ALTER TABLE `bsv_gateway_invoice` ADD COLUMN `attempt` INT UNSIGNED NOT NULL DEFAULT 1 AFTER `network`');
         }
         if (!$has('bsv_gateway_invoice', 'quote_source')) {
             $db->executeStatement('ALTER TABLE `bsv_gateway_invoice` ADD COLUMN `quote_source` VARCHAR(20) NULL AFTER `quote_rate`');
@@ -3704,11 +4233,67 @@ SQL);
             'SELECT COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t AND INDEX_NAME = :i ORDER BY SEQ_IN_INDEX',
             ['t' => 'bsv_gateway_invoice', 'i' => 'bsv_inv_gateway_invoice']
         );
-        if ($columns !== ['gateway_id', 'invoice_id', 'network']) {
-            if ($columns !== []) {
-                $db->executeStatement('ALTER TABLE `bsv_gateway_invoice` DROP INDEX `bsv_inv_gateway_invoice`');
+        if ($columns !== ['gateway_id', 'invoice_id', 'network', 'attempt']) {
+            $db->executeStatement('ALTER TABLE `bsv_gateway_invoice` ' . ($columns === [] ? '' : 'DROP INDEX `bsv_inv_gateway_invoice`, ')
+                . 'ADD UNIQUE KEY `bsv_inv_gateway_invoice` (`gateway_id`, `invoice_id`, `network`, `attempt`)');
+        }
+        $first = !$has('bsv_gateway_output', 'counted');
+        if ($first) {
+            // noted: 0 = to be recorded, 1 = recorded, 2 = stored by an earlier version, which does not write this column.
+            $db->executeStatement('ALTER TABLE `bsv_gateway_output` ADD COLUMN `counted` TINYINT(1) NOT NULL DEFAULT 0 AFTER `conf6_at`, ADD COLUMN `noted` TINYINT(1) NOT NULL DEFAULT 2 AFTER `counted`');
+        }
+        // Also later: PHP can go on with the code of the earlier version for a while after the update.
+        if ($first || (int) $db->fetchOne('SELECT COUNT(*) FROM `bsv_gateway_output` WHERE noted = 2') > 0) {
+            $this->readEarlierRecords(time(), $first);
+        }
+        // The earlier version does not watch an invoice that it closed after a first payment.
+        $db->executeStatement("UPDATE `bsv_gateway_invoice` SET watch_until = quote_at + 87300, next_check_at = 0 WHERE state = 'review' AND watch_until IS NULL AND quote_at > :since", ['since' => time() - 87300]);
+    }
+
+    /**
+     * Rows of an earlier version did not say which payments paid the invoice and which are in a transaction. That is
+     * read from FOSSBilling's transactions and balance entries. Every step gives the same result when it runs again, and
+     * the payments stay marked as not read until the last one.
+     */
+    private function readEarlierRecords(int $now, bool $first): void
+    {
+        $db = $this->db();
+        // Payments of an open row are judged by its next check.
+        $db->executeStatement("UPDATE `bsv_gateway_output` o JOIN `bsv_gateway_invoice` r ON r.id = o.bsv_invoice_id SET o.noted = 0 WHERE o.noted = 2 AND r.state IN ('new', 'open', 'expired')");
+        // PHP stopped between the credit and its mark.
+        foreach ($db->fetchAllAssociative("SELECT id, fb_transaction_id FROM `bsv_gateway_invoice` WHERE state = 'open' AND credited = 0 AND fb_transaction_id IS NOT NULL") as $row) {
+            if ($this->transactionCredit((int) $row['fb_transaction_id']) !== null) {
+                $db->executeStatement('UPDATE `bsv_gateway_invoice` SET credited = 1 WHERE id = :id', ['id' => $row['id']]);
             }
-            $db->executeStatement('ALTER TABLE `bsv_gateway_invoice` ADD UNIQUE KEY `bsv_inv_gateway_invoice` (`gateway_id`, `invoice_id`, `network`)');
+        }
+        // The payments that paid an invoice are the ones without a transaction of their own.
+        $db->executeStatement("UPDATE `bsv_gateway_output` o JOIN `bsv_gateway_invoice` r ON r.id = o.bsv_invoice_id SET o.counted = 1 WHERE o.noted = 2 AND (r.state = 'paid' OR r.credited = 1) AND (o.present = 1 OR o.txid = r.invalid_txid)");
+        // Several of them can have left the chain: the transaction of the invoice names them.
+        $gone = $db->fetchFirstColumn("SELECT t.note FROM `transaction` t JOIN `bsv_gateway_invoice` r ON r.fb_transaction_id = t.id WHERE r.invalid_at IS NOT NULL AND (r.state = 'paid' OR r.credited = 1)");
+        preg_match_all('/\b[0-9a-f]{64}:\d+/', implode("\n", $gone), $named);
+        $this->setOutputs($named[0], 'counted = 1', 'noted = 2');
+        $own = $db->fetchFirstColumn("SELECT t.txn_id FROM `transaction` t JOIN `bsv_gateway_invoice` r ON r.invoice_id = t.invoice_id AND r.gateway_id = t.gateway_id WHERE (r.state = 'paid' OR r.credited = 1) AND t.id <> r.fb_transaction_id AND t.txn_id IS NOT NULL");
+        $this->setOutputs($own, 'counted = 0', 'noted = 2');
+        // Payments that still wait for their confirmations, and payments that came back after their transaction said dropped.
+        $open = $db->fetchFirstColumn("SELECT t.txn_id FROM `transaction` t JOIN `bsv_gateway_invoice` r ON r.invoice_id = t.invoice_id AND r.gateway_id = t.gateway_id WHERE (t.status = 'received' OR (t.status = 'error' AND t.txn_status = 'dropped')) AND t.txn_id IS NOT NULL");
+        $this->setOutputs($open, 'noted = 0', 'noted = 2 AND present = 1');
+        if ($first) {
+            // Watched to the end by the earlier version: not read again. The others get one more check.
+            $db->executeStatement("UPDATE `bsv_gateway_invoice` SET watch_until = last_check_ok_at WHERE state IN ('paid', 'closed', 'review') AND watch_until <= :now AND last_check_ok_at < watch_until AND last_check_ok_at >= watch_until - 3600", ['now' => $now]);
+        }
+        // An address was left alone by its age, also when the cron or the data services were down, or when a check stored
+        // a payment at that moment: one more check.
+        $db->executeStatement("UPDATE `bsv_gateway_invoice` SET state = 'open', next_check_at = 0 WHERE state = 'expired' AND (COALESCE(last_check_ok_at, 0) < quote_at + 86400 OR id IN (SELECT bsv_invoice_id FROM `bsv_gateway_output` WHERE present = 1))");
+        $db->executeStatement('UPDATE `bsv_gateway_output` SET noted = 1 WHERE noted = 2');
+    }
+
+    /** Sets a flag on the outputs that the ids of FOSSBilling's transactions name (txid:vout). */
+    private function setOutputs(array $refs, string $set, string $where): void
+    {
+        foreach ($refs as $ref) {
+            if (preg_match('/^([0-9a-f]{64}):(\d+)$/', (string) $ref, $m) === 1) {
+                $this->db()->executeStatement('UPDATE `bsv_gateway_output` SET ' . $set . ' WHERE txid = :txid AND vout = :vout AND ' . $where, ['txid' => $m[1], 'vout' => (int) $m[2]]);
+            }
         }
     }
 
@@ -3735,10 +4320,17 @@ SQL);
         return is_array($row) ? $row : null;
     }
 
+    /** The row of the address that the payment page of the invoice shows: the last one that was given out. */
     public function findInvoiceRow(int $gateway, int $invoice, string $network): ?array
     {
-        return $this->one(
-            'SELECT * FROM `bsv_gateway_invoice` WHERE gateway_id = :gw AND invoice_id = :inv AND network = :net',
+        return $this->listInvoiceRows($gateway, $invoice, $network)[0] ?? null;
+    }
+
+    /** Every address given out for the invoice, the last one first. */
+    public function listInvoiceRows(int $gateway, int $invoice, string $network): array
+    {
+        return $this->db()->fetchAllAssociative(
+            'SELECT * FROM `bsv_gateway_invoice` WHERE gateway_id = :gw AND invoice_id = :inv AND network = :net ORDER BY attempt DESC',
             ['gw' => $gateway, 'inv' => $invoice, 'net' => $network]
         );
     }
@@ -3806,6 +4398,46 @@ SQL);
     }
 
     /**
+     * Records all the outputs of one transaction with one statement: if PHP stopped between two statements, a part of
+     * the payment would be missing from then on.
+     *
+     * @return list<string> the outputs (txid:vout) that were recorded before and are not recorded again
+     */
+    public function insertOutputs(array $outputs): array
+    {
+        if ($outputs === []) {
+            return [];
+        }
+        $cols = array_values(array_intersect(self::OUTPUT_INSERT, array_keys($outputs[0])));
+        $values = [];
+        $params = [];
+        foreach ($outputs as $i => $fields) {
+            $values[] = '(:' . implode('_' . $i . ', :', $cols) . '_' . $i . ')';
+            foreach ($cols as $c) {
+                $params[$c . '_' . $i] = $fields[$c];
+            }
+        }
+        try {
+            $this->db()->executeStatement(
+                'INSERT INTO `bsv_gateway_output` (`' . implode('`, `', $cols) . '`) VALUES ' . implode(', ', $values),
+                $params
+            );
+
+            return [];
+        } catch (\Throwable) {
+            // One of them is recorded for another invoice, so none was stored: one by one.
+            $before = [];
+            foreach ($outputs as $fields) {
+                if (!$this->insertOutput($fields)) {
+                    $before[] = $fields['txid'] . ':' . $fields['vout'];
+                }
+            }
+
+            return $before;
+        }
+    }
+
+    /**
      * @return bool false when the output was already recorded
      */
     public function insertOutput(array $fields): bool
@@ -3835,6 +4467,17 @@ SQL);
         }
     }
 
+    /** In one statement: the payments that one transaction names are all recorded, or none of them is. */
+    public function markNoted(array $ids): void
+    {
+        if ($ids !== []) {
+            $this->db()->executeStatement(
+                'UPDATE `bsv_gateway_output` SET noted = 1, updated_at = :now WHERE id IN (' . implode(', ', array_map('intval', $ids)) . ')',
+                ['now' => date('Y-m-d H:i:s')]
+            );
+        }
+    }
+
     public function updateOutput(int $id, array $fields): void
     {
         $fields['updated_at'] = date('Y-m-d H:i:s');
@@ -3850,30 +4493,48 @@ SQL);
     }
 
     /**
-     * Paid and closed rows that are still watched for money that arrives late.
+     * Paid and closed rows that are still watched for money that arrives late, until a check made after the end of
+     * the watch has answered.
      */
     public function listWatchRows(int $gateway, int $now): array
     {
         return $this->db()->fetchAllAssociative(
-            "SELECT * FROM `bsv_gateway_invoice` WHERE gateway_id = :gw AND (state IN ('paid', 'closed') OR (state = 'review' AND outcome IS NOT NULL AND outcome <> '')) AND watch_until IS NOT NULL AND watch_until > :now AND next_check_at <= :now2 ORDER BY next_check_at, id LIMIT 100",
+            "SELECT * FROM `bsv_gateway_invoice` WHERE gateway_id = :gw AND state IN ('paid', 'closed', 'review') AND watch_until IS NOT NULL AND (watch_until > :now OR last_check_ok_at < watch_until) AND next_check_at <= :now2 ORDER BY next_check_at, id LIMIT 100",
             ['gw' => $gateway, 'now' => $now, 'now2' => $now]
         );
     }
 
-    public function listStaleOpenRows(int $gateway, int $cutoff): array
+    /**
+     * Open rows whose price was set before $cutoff and that were checked at least $monitored seconds after that.
+     */
+    public function listStaleOpenRows(int $gateway, int $cutoff, int $monitored): array
     {
         return $this->db()->fetchAllAssociative(
-            "SELECT * FROM `bsv_gateway_invoice` WHERE gateway_id = :gw AND state = 'open' AND ((quote_at IS NOT NULL AND quote_at < :cutoff) OR (quote_at IS NULL AND issued_at < :cutoff2)) LIMIT 100",
-            ['gw' => $gateway, 'cutoff' => $cutoff, 'cutoff2' => $cutoff]
+            "SELECT * FROM `bsv_gateway_invoice` WHERE gateway_id = :gw AND state = 'open' AND credited = 0 AND ((quote_at IS NOT NULL AND quote_at < :cutoff AND last_check_ok_at > quote_at + :monitored) OR (quote_at IS NULL AND issued_at < :cutoff2)) LIMIT 100",
+            ['gw' => $gateway, 'cutoff' => $cutoff, 'monitored' => $monitored, 'cutoff2' => $cutoff]
         );
     }
 
-    public function countTransactionCredits(int $txId): int
+    /** What was added to the client's balance for a FOSSBilling transaction, or null when nothing was. */
+    public function transactionCredit(int $txId): ?float
     {
-        return (int) $this->db()->fetchOne(
-            "SELECT COUNT(*) FROM `client_balance` WHERE type = 'transaction' AND rel_id = :rel",
+        $sum = $this->db()->fetchOne(
+            "SELECT SUM(amount) FROM `client_balance` WHERE type = 'transaction' AND rel_id = :rel",
             ['rel' => (string) $txId]
         );
+
+        return is_numeric($sum) ? (float) $sum : null;
+    }
+
+    /** Whether FOSSBilling took the money for the invoice from the client's balance, after the credit of the transaction if one is given. */
+    public function invoiceCharged(int $invoiceId, ?int $txId = null): bool
+    {
+        $credit = $txId === null ? 0 : $this->db()->fetchOne("SELECT MAX(id) FROM `client_balance` WHERE type = 'transaction' AND rel_id = :rel", ['rel' => (string) $txId]);
+
+        return is_numeric($credit) && (int) $this->db()->fetchOne(
+            "SELECT COUNT(*) FROM `client_balance` WHERE type = 'invoice' AND rel_id = :rel AND amount < 0 AND id > :credit",
+            ['rel' => (string) $invoiceId, 'credit' => (int) $credit]
+        ) > 0;
     }
 }
 

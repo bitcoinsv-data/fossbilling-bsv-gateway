@@ -497,13 +497,15 @@ class FakeStore extends Payment_Adapter_Bitcoinsv_Store
 
     public function findInvoiceRow(int $gw, int $inv, ?string $network = null): ?array
     {
-        foreach ($this->invoices as $r) {
-            if ((int) $r['gateway_id'] === $gw && (int) $r['invoice_id'] === $inv && ($network === null || ($r['network'] ?? 'main') === $network)) {
-                return $r;
-            }
-        }
+        return $this->listInvoiceRows($gw, $inv, $network)[0] ?? null;
+    }
 
-        return null;
+    public function listInvoiceRows(int $gw, int $inv, ?string $network = null): array
+    {
+        $rows = array_filter($this->invoices, static fn (array $r): bool => (int) $r['gateway_id'] === $gw && (int) $r['invoice_id'] === $inv && ($network === null || ($r['network'] ?? 'main') === $network));
+        usort($rows, static fn (array $a, array $b): int => $b['attempt'] <=> $a['attempt']);
+
+        return $rows;
     }
 
     public function findInvoiceRowById(int $id): ?array
@@ -537,7 +539,7 @@ class FakeStore extends Payment_Adapter_Bitcoinsv_Store
     public function insertInvoiceRow(array $f): int
     {
         foreach ($this->invoices as $r) {
-            if (($r['gateway_id'] === $f['gateway_id'] && $r['invoice_id'] === $f['invoice_id'] && $r['network'] === $f['network'])
+            if (($r['gateway_id'] === $f['gateway_id'] && $r['invoice_id'] === $f['invoice_id'] && $r['network'] === $f['network'] && $r['attempt'] === ($f['attempt'] ?? 1))
                 || ($r['xpub_fp'] === $f['xpub_fp'] && $r['addr_index'] === $f['addr_index'])
                 || $r['address'] === $f['address']) {
                 throw new RuntimeException('Duplicate entry');
@@ -550,7 +552,7 @@ class FakeStore extends Payment_Adapter_Bitcoinsv_Store
             'next_check_at' => 0, 'check_errors' => 0, 'last_error' => null, 'received_sats' => 0, 'confirmed_sats' => 0,
             'fb_transaction_id' => null, 'credited' => 0, 'paid_at' => null, 'watch_until' => null,
             'invalid_at' => null, 'invalid_txid' => null, 'paid_over' => 0, 'paid_over_fiat' => null,
-            'outcome' => null, 'dropped_at' => null,
+            'outcome' => null, 'dropped_at' => null, 'attempt' => 1,
         ];
         $this->invoices[$id] = ['id' => $id] + $f + $defaults;
 
@@ -578,9 +580,22 @@ class FakeStore extends Payment_Adapter_Bitcoinsv_Store
             }
         }
         $id = $this->nextOutputId++;
-        $this->outputs[$id] = ['id' => $id] + $f + ['missing_since' => null, 'lock_signal' => 1, 'conf6_at' => null];
+        $this->outputs[$id] = ['id' => $id] + $f + ['missing_since' => null, 'lock_signal' => 1, 'conf6_at' => null, 'counted' => 0, 'noted' => 0];
 
         return true;
+    }
+
+    /** All of them at once, as the one statement of the real store. */
+    public function insertOutputs(array $outputs): array
+    {
+        return array_values(array_map(static fn (array $o): string => $o['txid'] . ':' . $o['vout'], array_filter($outputs, fn (array $o): bool => !self::insertOutput($o))));
+    }
+
+    public function markNoted(array $ids): void
+    {
+        foreach ($ids as $id) {
+            $this->outputs[(int) $id]['noted'] = 1;
+        }
     }
 
     public function updateOutput(int $id, array $fields): void
@@ -599,19 +614,43 @@ class FakeStore extends Payment_Adapter_Bitcoinsv_Store
     public function listWatchRows(int $gw, int $now): array
     {
         $rows = array_filter($this->invoices, static fn (array $r): bool => (int) $r['gateway_id'] === $gw
-            && (in_array($r['state'], ['paid', 'closed'], true) || ($r['state'] === 'review' && !empty($r['outcome'])))
-            && $r['watch_until'] !== null && (int) $r['watch_until'] > $now && (int) $r['next_check_at'] <= $now);
+            && in_array($r['state'], ['paid', 'closed', 'review'], true) && $r['watch_until'] !== null
+            && ((int) $r['watch_until'] > $now || ($r['last_check_ok_at'] !== null && $r['last_check_ok_at'] < $r['watch_until'])) && (int) $r['next_check_at'] <= $now);
         usort($rows, static fn (array $a, array $b): int => [$a['next_check_at'], $a['id']] <=> [$b['next_check_at'], $b['id']]);
 
         return array_slice($rows, 0, 100);
     }
 
-    public function listStaleOpenRows(int $gw, int $cutoff): array
+    public function listStaleOpenRows(int $gw, int $cutoff, int $monitored): array
     {
-        return array_values(array_filter($this->invoices, static function (array $r) use ($gw, $cutoff): bool {
-            return (int) $r['gateway_id'] === $gw && $r['state'] === 'open'
-                && (($r['quote_at'] !== null && $r['quote_at'] < $cutoff) || ($r['quote_at'] === null && $r['issued_at'] < $cutoff));
+        return array_values(array_filter($this->invoices, static function (array $r) use ($gw, $cutoff, $monitored): bool {
+            return (int) $r['gateway_id'] === $gw && $r['state'] === 'open' && (int) $r['credited'] === 0
+                && (($r['quote_at'] !== null && $r['quote_at'] < $cutoff && $r['last_check_ok_at'] > $r['quote_at'] + $monitored) || ($r['quote_at'] === null && $r['issued_at'] !== null && $r['issued_at'] < $cutoff));
         }));
+    }
+
+    public function transactionCredit(int $txId): ?float
+    {
+        $found = array_filter($this->credits, static fn (array $c): bool => $c['type'] === 'transaction' && $c['rel_id'] === (string) $txId);
+
+        return $found === [] ? null : (float) array_sum(array_column($found, 'amount'));
+    }
+
+    /** @var list<array{invoice: int, amount: float, credits?: int}> what FOSSBilling took from the balance for invoices, and how many credits there were */
+    public array $charges = [];
+
+    public function invoiceCharged(int $invoiceId, ?int $txId = null): bool
+    {
+        if ($txId === null) {
+            return in_array($invoiceId, array_column($this->charges, 'invoice'), true);
+        }
+        foreach ($this->credits as $i => $c) {
+            if ($c['type'] === 'transaction' && $c['rel_id'] === (string) $txId) {
+                return array_filter($this->charges, static fn (array $charge): bool => $charge['invoice'] === $invoiceId && ($charge['credits'] ?? PHP_INT_MAX) > $i) !== [];
+            }
+        }
+
+        return false;
     }
 
     public function countTransactionCredits(int $txId): int
@@ -761,6 +800,7 @@ class FakeInvoiceService
     public bool $payThrows = false;
     public bool $payWorks = true;
     public bool $depositThrows = false;
+    public ?FakeStore $store = null;
 
     public function __construct(private FakeDb $db)
     {
@@ -793,6 +833,9 @@ class FakeInvoiceService
         }
         if ($this->payWorks) {
             $invoice->status = 'paid';
+            if ($this->store !== null) {
+                $this->store->charges[] = ['invoice' => (int) $invoice->id, 'amount' => (float) $invoice->total, 'credits' => count($this->store->credits)];
+            }
         }
 
         return true;
@@ -812,6 +855,7 @@ class FakeInvoiceService
     public function addNote(object $invoice, string $note): bool
     {
         $this->notes[] = [(int) $invoice->id, $note];
+        $invoice->notes = ($invoice->notes ?? '') . $note . "\n";
 
         return true;
     }
@@ -903,10 +947,17 @@ class FakeTransactionService
 
     public function create(array $data): int
     {
+        // Like FOSSBilling: the same data again gives back the transaction it made before.
+        $hash = hash('sha256', json_encode([$data['source'] ?? null, $data['get'] ?? null]));
+        foreach ($this->db->models['Transaction'] ?? [] as $known) {
+            if (isset($data['get']) && ($known->ipn_hash ?? null) === $hash) {
+                return (int) $known->id;
+            }
+        }
         $id = count($this->db->models['Transaction'] ?? []) + 100 + count($this->created);
         $tx = (object) [
             'id' => $id, 'invoice_id' => $data['invoice_id'], 'gateway_id' => $data['gateway_id'], 'txn_id' => $data['txn_id'] ?? null,
-            'status' => 'received', 'note' => $data['note'] ?? null, 'ipn' => json_encode($data), 'type' => null, 'error' => null,
+            'status' => 'received', 'note' => $data['note'] ?? null, 'ipn' => json_encode($data), 'ipn_hash' => $hash, 'type' => null, 'error' => null,
         ];
         $this->db->put('Transaction', $tx);
         $this->created[] = $data;
@@ -962,6 +1013,7 @@ class Rig
         $this->chain->install($this->http);
         $this->logger = new FakeLogger();
         $this->invoiceService = new FakeInvoiceService($this->db);
+        $this->invoiceService->store = $this->store;
         $this->clientService = new FakeClientService($this->store);
         $this->txService = new FakeTransactionService($this->db);
         $this->system = new FakeSystem();

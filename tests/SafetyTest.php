@@ -180,9 +180,10 @@ assertTrue((int) array_values($rig->store->outputs)[0]['present'] === 0 && $rig-
 
 // The schema step is part of the migration, not of payment processing.
 $source = (string) file_get_contents(__DIR__ . '/../Bitcoinsv.php');
-foreach (['lock_signal', 'conf6_at', 'invalid_at', 'invalid_txid', 'paid_over', 'paid_over_fiat'] as $column) {
+foreach (['lock_signal', 'conf6_at', 'invalid_at', 'invalid_txid', 'paid_over', 'paid_over_fiat', 'counted'] as $column) {
     assertTrue(str_contains($source, "!\$has('bsv_gateway_output', '{$column}')") || str_contains($source, "'{$column}' =>") && str_contains($source, "ADD COLUMN `' . \$column"), "Column {$column} is added by migrate()");
 }
+assertTrue(str_contains($source, "!\$has('bsv_gateway_invoice', 'attempt')") && str_contains($source, 'ADD COLUMN `attempt`') && str_contains($source, 'ADD COLUMN `noted`'), 'Columns attempt and noted are added by migrate()');
 
 // ---- Rate sources: CoinGecko first, then BananaBlocks -----------------------------------------------------------------------
 $cfg = Payment_Adapter_Bitcoinsv::getConfig()['form'];

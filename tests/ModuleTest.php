@@ -442,7 +442,7 @@ foreach (array_keys($labels) as $k) {
         $messages[] = substr($k, 0, -7);
     }
 }
-foreach (['waiting', 'seen', 'finalizing', 'finalizing_late', 'partial', 'closed_short', 'closed_late', 'invoice_expired', 'paid', 'closed_paid', 'closed_other'] as $msg) {
+foreach (['waiting', 'seen', 'finalizing', 'finalizing_late', 'partial', 'closed_short', 'closed_late', 'closed_unconfirmed', 'invoice_expired', 'paid', 'closed_paid', 'closed_other'] as $msg) {
     assertTrue(in_array($msg, $messages, true) && $labels[$msg] !== '' && $labels[$msg . '_detail'] !== '', "Status line and sentence exist for {$msg}");
 }
 foreach (['expired'] as $msg) {
@@ -475,7 +475,8 @@ assertEquals('This invoice will expire in :time', $labels['time_left'], 'Countdo
 assertEquals('1 BSV = :rate :currency, updates in :time', $labels['rate_line_refresh'], 'Rate line of a price that is set again');
 assertEquals('View invoice', $labels['continue'], 'The button after payment says View invoice');
 assertEquals('Payment received, amount was short', $labels['closed_short'], 'Short at the deadline: heading');
-assertEquals('Invoice Expired', $labels['closed_late'], 'Paid late: the Invoice Expired heading');
+assertEquals('Invoice Expired', $labels['closed_late'], 'Paid late: heading');
+assertEquals('Invoice Expired', $labels['closed_unconfirmed'], 'Not confirmed in time: heading');
 assertEquals('Invoice Paid', $labels['closed_paid'], 'Paid invoice heading');
 assertEquals('This invoice is paid.', $labels['closed_paid_detail'], 'Paid invoice sentence');
 assertEquals('Please send :due BSV to the address above.', $labels['partial_detail'], 'Partial: the amount still due');
@@ -747,7 +748,7 @@ assertTrue(str_contains($card, 'id="bsv-pay-qr-switch" class="btn-group btn-grou
 
 // ---- The contact link on every state ----------------------------------------------------------------------------------------
 $pages = [['waiting', 'waiting'], ['expired', 'expired'], ['partial', 'partial'], ['seen', 'seen'], ['seen', 'finalizing'], ['paid', 'paid'],
-    ['closed', 'closed_paid'], ['closed', 'closed_other'], ['closed', 'closed_short'], ['closed', 'closed_late'], ['expired', 'invoice_expired'],
+    ['closed', 'closed_paid'], ['closed', 'closed_other'], ['closed', 'closed_short'], ['closed', 'closed_late'], ['closed', 'closed_unconfirmed'], ['expired', 'invoice_expired'],
     ['not_ready', 'not_ready_rate'], ['unavailable', 'unavailable']];
 foreach ([['name' => 'Example Shop', 'email' => 'billing@example.test'], ['name' => 'Example Shop', 'email' => '']] as $company) {
     $rig = new Rig();

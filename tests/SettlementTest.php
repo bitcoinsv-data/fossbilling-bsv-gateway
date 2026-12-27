@@ -345,10 +345,11 @@ $calls = $rig->http->count('/addresses/history/all');
 assertTrue($calls > 0 && $rig->row(120)['state'] === 'open', 'Two hours after the price ran out the address is still watched');
 $rig->advance(23 * 3600);
 $rig->recheck();
-assertEquals('expired', $rig->row(120)['state'], '24 hours after the price ran out the row expires');
+assertEquals($calls + 1, $rig->http->count('/addresses/history/all'), '24 hours after the price ran out the address is checked once more');
 $calls = $rig->http->count('/addresses/history/all');
 $rig->advance(61);
 $rig->recheck();
+assertEquals('expired', $rig->row(120)['state'], 'After that check the row expires');
 assertEquals($calls, $rig->http->count('/addresses/history/all'), 'Expired rows are not checked by cron');
 $r = $rig->poll(120);
 assertEquals('expired', $r['state'], 'A poll reopens an expired row');
@@ -395,7 +396,7 @@ $r = $rig->poll(22);
 assertTrue($r['state'] === 'closed' && $r['outcome'] === 'late' && $r['address'] === null && $r['txid'] === $tx, 'The page shows no address, carries the late outcome and the transaction id');
 assertEquals('closed_late', $r['msg'], 'Paid late: the closed text for a late payment');
 $html = $rig->html(22);
-assertTrue(str_contains($html, 'An invoice is only valid for 15 minutes. Return to the store if you would like to resubmit a payment.') && str_contains($html, 'Txn ID: <span id="bsv-pay-txid" class="font-monospace">' . callPrivate(Payment_Adapter_Bitcoinsv::class, 'shortTxid', $tx) . '</span>'), 'Paid late: the card shows the expired text and the short Txn ID');
+assertTrue(str_contains($html, 'polite">Invoice Expired</div>') && str_contains($html, 'class="small text-muted">An invoice is only valid for 15 minutes. This invoice was fully paid after expiration. Please contact us, so that we can fulfill your order.</div>') && str_contains($html, 'Txn ID: <span id="bsv-pay-txid" class="font-monospace">' . callPrivate(Payment_Adapter_Bitcoinsv::class, 'shortTxid', $tx) . '</span>'), 'Paid late: the card says that the payment arrived, to contact the merchant, and the short Txn ID');
 assertEquals("abcdefghij…uvwxyz", callPrivate(Payment_Adapter_Bitcoinsv::class, 'shortTxid', 'abcdefghijklmnopqrstuvwxyz'), 'A long transaction id shows its first 10 and last 6 characters');
 assertEquals('abcdefghijklmnopqrst', callPrivate(Payment_Adapter_Bitcoinsv::class, 'shortTxid', 'abcdefghijklmnopqrst'), 'A short one shows in full');
 
@@ -615,8 +616,10 @@ $other = new Payment_Adapter_Bitcoinsv(['xpub' => 'xpub68Gmy5EdvgibQVfPdqkBBCHxA
 $other->setDi($rig->di);
 setPrivate($other, 'store', $rig->store);
 setPrivate($other, 'clock', fn (): int => $rig->now);
+setPrivate($other, 'sleeper', static fn (int $micro) => $rig->advance(1));
 $rig->invoice(37);
 $other->getHtml(null, 37, false);
+assertTrue($rig->row(37) !== null && $rig->row(37)['address'] !== $a, 'A new xpub gives an address of its own');
 $rig->invoice(38);
 $rig->html(38);
 $other->getHtml(null, 36, false);
@@ -753,9 +756,9 @@ assertTrue(in_array([151, $invalid], $rig->invoiceService->notes, true), 'The in
 assertTrue(count(array_filter($rig->logger->lines, static fn (string $l): bool => $l === 'warning: Bitcoin SV (BSV) invoice #151 has payments that failed to confirm on time.')) === 1, 'A warning line is logged');
 assertEquals('unpaid', $rig->db->models['Invoice'][151]->status, 'The invoice stays unpaid');
 $r = $rig->poll(151);
-assertTrue($r['msg'] === 'invoice_expired' && $r['address'] === null, 'The page shows Invoice Expired and no address');
+assertTrue($r['msg'] === 'closed_unconfirmed' && $r['address'] === null, 'The page shows that the payment was not confirmed, and no address');
 $html = $rig->html(151);
-assertTrue(str_contains($html, 'Invoice Expired') && str_contains($html, 'An invoice is only valid for 15 minutes. Return to the store if you would like to resubmit a payment.'), 'The card has the Invoice Expired heading and body, filled in');
+assertTrue(str_contains($html, 'polite">Invoice Expired</div>') && str_contains($html, 'class="small text-muted">Your payment did not confirm in time. Please contact us.</div>'), 'The card has the heading and the text of a payment that was not confirmed');
 assertTrue(str_contains($html, 'Txn ID: <span id="bsv-pay-txid" class="font-monospace">' . callPrivate(Payment_Adapter_Bitcoinsv::class, 'shortTxid', $tx) . '</span>'), 'The card has the Txn ID');
 $rig->chain->confirm($tx, $rig->chain->tip + 1, $rig->now);
 $rig->chain->tip++;
@@ -766,7 +769,7 @@ $rig->poll(151);
 assertTrue($rig->db->models['Invoice'][151]->status === 'unpaid' && creditsOf($rig) === 0, 'A block after that does not pay the invoice');
 $rig->db->models['Invoice'][151]->status = 'paid';
 $r = $rig->poll(151);
-assertTrue($r['msg'] === 'closed_paid' && $rig->row(151)['state'] === 'review', 'Marked as paid in FOSSBilling: an open page that polls shows the invoice as paid, not Invoice Expired');
+assertTrue($r['msg'] === 'closed_paid' && $rig->row(151)['state'] === 'review', 'Marked as paid in FOSSBilling: an open page that polls shows the invoice as paid');
 
 // ---- A partial row and a data service outage across the deadline --------------------------------------------------------------
 $rig = new Rig();

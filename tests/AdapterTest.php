@@ -381,7 +381,7 @@ assertEquals('coingecko', $rig->row(72)['quote_source'], 'A currency BananaBlock
 assertTrue(str_contains($html, Rig::ADDR0), 'CHF with a CoinGecko price: address shown');
 
 // The schema key moved to v3 so that a shop that updates adds quote_source
-assertTrue(str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), 'bsv_gateway.schema.v5') && !str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), 'bsv_gateway.schema.v3'), 'The schema cache key is v5');
+assertTrue(str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), 'bsv_gateway.schema.v6') && !str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), 'bsv_gateway.schema.v3'), 'The schema cache key is v5');
 assertTrue(str_contains((string) file_get_contents(__DIR__ . '/../Bitcoinsv.php'), 'ADD COLUMN `quote_source` VARCHAR(20) NULL AFTER `quote_rate`'), 'The migration adds quote_source');
 
 // ---- The card: invoice number, page checking ----------------------------------------------------------------------------

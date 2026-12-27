@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.2.3 (2026-12-27)
+
+- If FOSSBilling failed or PHP stopped while an invoice with two partial payments was being recorded, the second payment could be credited twice. This is fixed, and the next check now finishes the work.
+- If a confirmed payment was dropped from the chain, its invoice could still be marked paid, or the note about it could be missing. This is fixed.
+- Payments made while the cron was not running, or while no data service answered, are now found afterwards, even after more than 24 hours.
+- If more payments arrive after an invoice was canceled, marked paid by hand, paid late or paid partial, each one now gets its own transaction. Before, later payments could be missed.
+- A payment made in time could be recorded as paid late when the gateway was busy with another invoice, or as invalid when a data service did not answer. This is fixed.
+- A payment for an invoice that you marked paid by hand is now recorded as Processed only after it is confirmed.
+- If a payment arrives after the invoice was paid from the client's balance, it is now added to that balance. Before, its note said that the invoice was marked paid by hand.
+- If an invoice is underpaid or overpaid with several payments, the invoice note now lists their transaction IDs. Before, it listed only the first one.
+- If a dropped payment is back on the chain, it is now recorded again. Before, its record could still say that it was dropped.
+- If FOSSBilling could not save the note about a dropped payment, the note was lost. The next check now writes it.
+- If a payment was dropped and the invoice expired, the payment page now shows a new BSV address with a new price. The first BSV address is still checked.
+- A failed check of one invoice no longer stops the checks of the others.
+- Payment page: customers who paid late, or whose payment did not confirm in time, are now asked to contact you. Before, the page invited them to pay again.
+- Payment page: if the BSV address cannot be shown at first, the page now tries again by itself. A page that was left open for a day no longer shows an old price.
+- The gateway updates its tables by itself. Payments that are already recorded are not recorded again.
+
 ## 1.2.2 (2026-12-11)
 
 - Tidier code comments and test names. No change in behaviour.
